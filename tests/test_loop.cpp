@@ -48,7 +48,8 @@ static MoveResult move(double revs, double rpm, double acc_rps2, double SETTLE_S
     const double start = rig.m.turns();
     long         after = 0;
     while (after < SETTLE_S / rig.period) {
-        rig.tick(g.tick(rig.period));
+        const int32_t n = g.tick(rig.period);
+        rig.tick(n, g.age);
         res.max_err_deg = std::max(res.max_err_deg, std::fabs(g_ctl.pos_err * 360.0));
         res.max_vbus    = std::max(res.max_vbus, rig.m.vbus);
         res.max_current = std::max(res.max_current, std::hypot(rig.m.ia, rig.m.ib));

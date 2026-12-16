@@ -71,13 +71,26 @@ inline EncSample enc_finish(bool ok, uint32_t hi)
 }
 
 // ------------------------------------------------------------- счётчик шагов
-// TIM2 считает фронты STEP, направление счёта задаёт вход DIR (прерывание в stepdir.cpp).
-inline int32_t step_delta(Fast &f)
+// TIM2 считает фронты STEP, направление счёта задаёт вход DIR (прерывание в stepdir.cpp);
+// TIM5 — время от последнего фронта (сбрасывается каждым).
+struct StepSample {
+    int32_t n;   // шагов за период со знаком
+    float   age; // от последнего шага до замера, доля периода ШИМ
+};
+inline StepSample step_sample(Fast &f)
 {
-    const auto cnt = static_cast<uint16_t>(TIM2->CNT);
-    const auto d   = static_cast<int16_t>(cnt - f.step_last);
-    f.step_last    = cnt;
-    return d;
+    auto cnt = static_cast<uint16_t>(TIM2->CNT);
+    if (cnt == f.step_last) // шагов не было — время не нужно (чтение таймера на шине APB1 не даром)
+        return { 0, 0.0f };
+    auto       t    = static_cast<uint16_t>(TIM5->CNT);
+    const auto cnt2 = static_cast<uint16_t>(TIM2->CNT);
+    if (cnt2 != cnt) { // фронт пришёл между чтениями: он и последний, время — заново
+        cnt = cnt2;
+        t   = static_cast<uint16_t>(TIM5->CNT);
+    }
+    const auto d = static_cast<int16_t>(cnt - f.step_last);
+    f.step_last  = cnt;
+    return { d, static_cast<float>(t) * f.step_k };
 }
 
 } // namespace board

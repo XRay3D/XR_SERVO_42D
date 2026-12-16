@@ -264,7 +264,8 @@ struct Ctl {
     void plan_test_dec(const ctl::Cfg &c);
 
     // АЦП: сырые отсчёты токов и напряжения питания; step_delta — шаги за период.
-    void fast_begin(uint16_t adc_ia, uint16_t adc_ib, uint16_t adc_vbus, int32_t step_delta);
+    // step_age — доля периода от последнего фронта STEP до замера (смысл есть при step_delta ≠ 0).
+    void fast_begin(uint16_t adc_ia, uint16_t adc_ib, uint16_t adc_vbus, int32_t step_delta, float step_age = 0.0f);
     // Задание на период: шаги со входа и от тестового генератора, сглаживание.
     void fast_command();
     // enc_raw — 14 бит; parity_ok — чётность сошлась; no_mag — флаг «нет магнита».
@@ -293,6 +294,9 @@ private:
     float    init_sa_ = 0.0f, init_sb_ = 0.0f;
     float    open_i_ = 0.0f;
     bool     resync_ = false; // следующий период: задание — в текущее положение
+    float      step_age_ = 0.0f; // доля периода от последнего фронта STEP до замера
+    StepInterp step_in_;         // шаги со входа, достроенные по времени
+    int32_t    test_sub_ = 0;    // дробная часть шага тестового генератора, выданная в задание, 1/sub шага
     float    vbus_raw_ = 0.0f, vbus_slope_ = 0.0f;
     // Прямая w(t) по отсчётам: наклон — ускорение; заодно средний ток.
     struct Fit {

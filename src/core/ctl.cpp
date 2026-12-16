@@ -154,6 +154,8 @@ void Ctl::build_cfg(Cfg &c) const
 void Ctl::sync_command()
 {
     cmdf.set_position(obs.rev, obs.th.turns());
+    step_in_.reset();
+    test_sub_ = 0;
 }
 
 bool Ctl::apply_cfg(const Cfg &c)
@@ -454,7 +456,20 @@ void Ctl::fast_command()
         const float share = room >= heat ? 1.0f : std::max(room, 0.0f) / heat;
         leg_dec_ = share < 1.0f ? 1.0f / (share / leg_src_ + (1.0f - share) / test_dec_slow) : leg_src_;
     }
-    cmdf.update(step_delta * c.dir_sign + test.tick(c, rq, iq_limited_, obs.w * static_cast<float>(c.steps_rev), leg_dec_));
+    // Задание в долях шага: шаги со входа — достроенные по времени, тестовый генератор — с
+    // дробной частью своего положения (иначе на ходу тот же гул от целых шагов за период).
+    const int32_t sub = cmdf.sub;
+    const int32_t tn  = test.tick(c, rq, iq_limited_, obs.w * static_cast<float>(c.steps_rev), leg_dec_);
+    const Test    tm  = test.mode;
+    if (step_delta == 0 && step_in_.off == 0 && tn == 0 && test_sub_ == 0 && tm == Test::off) {
+        step_in_.idle(); // стоянка: ни шагов, ни хода — задание не меняется
+        cmdf.update(0);
+        return;
+    }
+    const float   tf  = tm == Test::move || tm == Test::jog || tm == Test::cog ? static_cast<float>(test.dir) * test.frac : 0.0f;
+    const auto    ts  = static_cast<int32_t>(tf * static_cast<float>(sub));
+    cmdf.update(step_in_.update(step_delta * c.dir_sign, step_age_, sub) + tn * sub + ts - test_sub_);
+    test_sub_ = ts;
 }
 
 PwmDuty Ctl::run_step(const Cfg &c, bool servo)
@@ -811,7 +826,7 @@ PwmDuty Ctl::cal_step(const Cfg &c, bool enc_ok)
 
 // ------------------------------------------------------------- быстрый контур
 
-void Ctl::fast_begin(uint16_t adc_ia, uint16_t adc_ib, uint16_t adc_vbus, int32_t step_delta_)
+void Ctl::fast_begin(uint16_t adc_ia, uint16_t adc_ib, uint16_t adc_vbus, int32_t step_delta_, float step_age)
 {
     const Cfg  &c  = cfg();
     const State st = state; // состояние меняет только быстрый контур: читаем один раз
@@ -819,6 +834,7 @@ void Ctl::fast_begin(uint16_t adc_ia, uint16_t adc_ib, uint16_t adc_vbus, int32_
 
     ticks      = n;
     step_delta = step_delta_;
+    step_age_  = step_age;
     // Напряжение питания измеряется за RC-цепью (≈ 1 мс), а при торможении растёт на вольты
     // за миллисекунду. Восстанавливаем быстрое значение: отсчёт + наклон × постоянная времени.
     const float v_raw = static_cast<float>(adc_vbus) * hw::VBUS_PER_LSB;

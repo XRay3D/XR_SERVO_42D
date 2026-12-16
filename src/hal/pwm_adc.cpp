@@ -93,6 +93,7 @@ void pwm_adc_init(uint16_t ar)
 {
     RCC->APB1PCLKEN |= RCC_APB1PCLKEN_TIM3EN | RCC_APB1PCLKEN_TIM4EN;
     g_fast.pwm_ar = ar;
+    g_fast.step_k = 0.5f / static_cast<float>(ar); // период ШИМ — 2·AR отсчётов 32 МГц, как у TIM5
 
     adc_init();
 

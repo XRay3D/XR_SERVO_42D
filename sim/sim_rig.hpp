@@ -24,7 +24,8 @@ struct Rig {
     // Стенд с полным приложением (app::init / app::poll); flash — в памяти (host::flash).
     void init_app();
 
-    void tick(int32_t step_delta = 0);
+    // step_age — доля периода от последнего шага до замера (на плате её даёт TIM5).
+    void tick(int32_t step_delta = 0, float step_age = 0.0f);
     void run(double seconds);
     // Крутить, пока условие не выполнится; false — не дождались за timeout секунд.
     template <typename F>
@@ -46,12 +47,14 @@ private:
     ctl::Cfg   cfg_{};
 };
 
-// Генератор шагов «как ЧПУ»: трапеция скорости, целые шаги по периодам контура.
+// Генератор шагов «как ЧПУ»: трапеция скорости, целые шаги по периодам контура; шаг —
+// когда положение проходит середину между целыми, время последнего — в age.
 struct StepGen {
     double pos = 0.0, vel = 0.0; // шаги, шаги/с
     double target = 0.0;
     double v_max = 0.0, acc = 0.0;
     long   emitted = 0;
+    float  age = 0.0f; // доля периода от последнего выданного шага до конца периода
 
     void    move(double steps, double v_max_, double acc_);
     int32_t tick(double dt);

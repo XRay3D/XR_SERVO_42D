@@ -40,7 +40,7 @@ void Rig::ideal_lut()
         g_enc_lut.t[i] = static_cast<uint16_t>(std::lround(m.true_turns_for_raw(i / 256.0) * 65536.0));
 }
 
-void Rig::tick(int32_t step_delta)
+void Rig::tick(int32_t step_delta, float step_age)
 {
     // Вершина счётчика: замеры.
     uint16_t a = m.adc_ia(), b = m.adc_ib();
@@ -53,7 +53,7 @@ void Rig::tick(int32_t step_delta)
     for (int k = 0; k < 4; k++)
         duty[k] = static_cast<double>(duty_next[k]) / pwm_ar;
 
-    g_ctl.fast_begin(a, b, v, step_delta);
+    g_ctl.fast_begin(a, b, v, step_delta, step_age);
     g_ctl.fast_command();
     duty_next = g_ctl.fast_end(enc, !parity_error, m.enc_no_magnet);
 
@@ -103,5 +103,10 @@ int32_t StepGen::tick(double dt)
     long want = std::lround(pos);
     auto d    = static_cast<int32_t>(want - emitted);
     emitted   = want;
+    // Последний шаг — проход через want ∓ 0,5; сколько с тех пор прошло, по скорости.
+    if (d != 0 && v > 0.0) {
+        const double past = std::fabs(pos - (static_cast<double>(want) - (d > 0 ? 0.5 : -0.5)));
+        age = static_cast<float>(std::clamp(past / (v * dt), 0.0, 1.0));
+    }
     return d;
 }

@@ -53,7 +53,9 @@ inline void regular_group(Fast &f)
     ADC->CTRL2 = ADC_CTRL2_RUN | ADC_CTRL2_SWSTRRCH;
 }
 
-[[gnu::noinline]] void fast_body()
+// flatten: весь расчёт встраивается сюда (LTO). Без него Ctl::fast_end после достройки шагов
+// по времени перестал встраиваться сам — вызов и сохранение регистров, +3 % периода (16.12.2026).
+[[gnu::noinline, gnu::flatten]] void fast_body()
 {
     Fast          &f  = g_fast;
     const uint32_t t0 = SysTick->VAL;
@@ -64,11 +66,11 @@ inline void regular_group(Fast &f)
     const auto     ia    = static_cast<uint16_t>(ADC->JDAT1);
     const auto     ib    = static_cast<uint16_t>(ADC->JDAT2);
     regular_group(f);
-    const int32_t steps = step_delta(f);
+    const StepSample steps = step_sample(f);
 
     // Три куска расчёта — три байта обмена с энкодером.
     bool ok = enc_next();
-    g_ctl.fast_begin(ia, ib, f.adc_vbus, steps);
+    g_ctl.fast_begin(ia, ib, f.adc_vbus, steps.n, steps.age);
     const uint32_t hi = enc_high(ok);
     g_ctl.fast_command();
     const EncSample e = enc_finish(ok, hi);

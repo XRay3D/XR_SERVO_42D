@@ -96,6 +96,7 @@ struct Fast {
     uint16_t pwm_ar    = 640;        // период таймера ШИМ (регистр AR)
     uint16_t adc_vbus  = 0;          // последний замер напряжения питания
     uint16_t step_last = 0;          // счётчик шагов на прошлом периоде
+    float    step_k    = 1.0f / 1280.0f; // отсчёт TIM5 → доля периода ШИМ: 1 / (2·AR)
     uint16_t temp_raw  = 0;
     bool     temp_valid = false;
     bool     temp_conv  = false;     // идущее регулярное преобразование — температура

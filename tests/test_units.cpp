@@ -46,7 +46,7 @@ static void test_cmd_filter()
         for (int k = 0; k < 200000; k++) {
             int x = d(rng);
             sum += x;
-            f.update(x);
+            f.update(x * f.sub);
         }
         for (unsigned k = 0; k < n1 + n2; k++)
             f.update(0);
@@ -57,14 +57,15 @@ static void test_cmd_filter()
     // Постоянная скорость: 2 шага за период при 3200 шагов/об и 25 кГц = 15,625 об/с.
     CmdFilter f;
     f.config(3200, 13, 12, 25000.0f);
+    CHECK(f.sub == CmdFilter::SUB_MAX);
     for (int k = 0; k < 100; k++)
-        f.update(2);
+        f.update(2 * f.sub);
     CHECK_NEAR(f.vel, 15.625, 1e-3);
     CHECK_NEAR(f.acc, 0.0, 1e-3);
     {
         CmdFilter s = f; // сглаженное ускорение затухает с постоянной времени 1 мс
         for (int k = 0; k < 400; k++)
-            s.update(2);
+            s.update(2 * s.sub);
         CHECK_NEAR(s.acc_smooth, 0.0, 0.5);
     }
     // Задержка фильтра: (n1 + n2 − 2)/2 периодов.
@@ -73,8 +74,59 @@ static void test_cmd_filter()
     // Отрицательное направление через ноль оборота.
     f.set_position(0, 0.0f);
     for (int k = 0; k < 50; k++)
-        f.update(-1);
+        f.update(-f.sub);
     CHECK(f.rev == -1 && f.frac >= 0 && f.frac < f.mod);
+    // Долей шага столько, чтобы модуль положения поместился в int32 с запасом.
+    CmdFilter g;
+    g.config(65535, 64, 64, 16000.0f);
+    CHECK(g.sub >= 1 && static_cast<int64_t>(g.mod) < (1ll << 30));
+}
+
+// Шаги, достроенные по времени: генератор шагов с точными моментами фронтов.
+static void test_step_interp()
+{
+    section("достройка шагов по времени");
+    constexpr int32_t SUB = 256;
+    // Частота шагов 1,05 от частоты контура: целые шаги за период — «1, 1, …, 2» (биения).
+    // Достроенное задание растёт по прямой: приращения за период почти равны.
+    for (double rate : { 1.05, 0.37, 2.6, 0.02 }) {
+        StepInterp si;
+        double   x = 0.3; // положение «как у ЧПУ», шаги
+        long     n_total = 0;
+        int64_t  out     = 0;
+        int32_t  lo = INT32_MAX, hi = INT32_MIN;
+        for (int k = 0; k < 4000; k++) {
+            const double x1 = x + rate;
+            const auto   n  = static_cast<int32_t>(std::floor(x1) - std::floor(x));
+            const float  a  = n ? static_cast<float>((x1 - std::floor(x1)) / rate) : 0.0f;
+            x = x1;
+            n_total += n;
+            const int32_t d = si.update(n, a, SUB);
+            out += d;
+            if (k > 200 && rate > 0.1) {
+                lo = std::min(lo, d);
+                hi = std::max(hi, d);
+            }
+            CHECK(out <= static_cast<int64_t>(n_total) * SUB && out >= (static_cast<int64_t>(n_total) - 1) * SUB);
+        }
+        if (rate > 0.1) // разброс приращения — округление, а не целый шаг
+            CHECK(hi - lo <= 2);
+        for (int k = 0; k < 200; k++) // остановка: задание доходит ровно до последнего шага
+            out += si.update(0, 0.0f, SUB);
+        CHECK(out == static_cast<int64_t>(n_total) * SUB);
+        std::printf("  %.2f шага за период: приращение %d…%d (1/%d шага), после остановки — ровно %ld шагов\n", rate,
+                    rate > 0.1 ? lo : 0, rate > 0.1 ? hi : 0, SUB, n_total);
+    }
+    // Смена направления и сброс: ничего не теряется.
+    StepInterp si;
+    int64_t    out = 0;
+    for (int k = 0; k < 100; k++)
+        out += si.update(1, 0.3f, SUB);
+    for (int k = 0; k < 60; k++)
+        out += si.update(-2, 0.6f, SUB);
+    for (int k = 0; k < 100; k++)
+        out += si.update(0, 0.0f, SUB);
+    CHECK(out == (100 - 120) * SUB);
 }
 
 static void test_enc_lut()
@@ -354,6 +406,7 @@ int main()
 {
     test_trig();
     test_cmd_filter();
+    test_step_interp();
     test_enc_lut();
     section("построение калибровки");
     test_calib(+1, 50, 0.123);

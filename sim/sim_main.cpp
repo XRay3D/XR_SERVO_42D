@@ -147,7 +147,8 @@ int main(int argc, char **argv)
     double emax = 0, e2 = 0, vbmax = 0, imax = 0;
     long   n = 0, after = 0;
     while (after < 0.3 / rig.period && g_ctl.state != ctl::State::fault) {
-        rig.tick(g.tick(rig.period));
+        const int32_t sn = g.tick(rig.period);
+        rig.tick(sn, g.age);
         const double e = g_ctl.pos_err * 360.0;
         emax = std::max(emax, std::fabs(e));
         e2 += e * e;
