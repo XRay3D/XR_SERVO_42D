@@ -3,3 +3,5 @@ compile_commands.json
 gui/compile_commands.json
 __pycache__/
 *.pyc
+.cache/
+.claude/
