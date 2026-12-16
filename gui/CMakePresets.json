@@ -1,0 +1,15 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "gui",
+      "displayName": "Настройщик привода (Qt 6)",
+      "generator": "Ninja",
+      "binaryDir": "$env{HOME}/build/servo42d-fw/gui",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "gui", "configurePreset": "gui" }
+  ]
+}

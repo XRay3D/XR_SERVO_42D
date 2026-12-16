@@ -1,0 +1,35 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "target",
+      "displayName": "Прошивка N32L403KB",
+      "generator": "Ninja",
+      "binaryDir": "$env{HOME}/build/servo42d-fw/target",
+      "toolchainFile": "${sourceDir}/cmake/arm-none-eabi.cmake",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "target-swd",
+      "displayName": "Прошивка с постоянно включённым SWD (кнопки MENU/NEXT отключены)",
+      "inherits": "target",
+      "binaryDir": "$env{HOME}/build/servo42d-fw/target-swd",
+      "cacheVariables": { "KEEP_SWD": "ON" }
+    },
+    {
+      "name": "host",
+      "displayName": "Тесты и модель на ПК",
+      "generator": "Ninja",
+      "binaryDir": "$env{HOME}/build/servo42d-fw/host",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "target", "configurePreset": "target" },
+    { "name": "target-swd", "configurePreset": "target-swd" },
+    { "name": "host", "configurePreset": "host" }
+  ],
+  "testPresets": [
+    { "name": "host", "configurePreset": "host", "output": { "outputOnFailure": true } }
+  ]
+}

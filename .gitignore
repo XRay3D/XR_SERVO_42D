@@ -1,0 +1,5 @@
+# Генерируются сборкой, содержат пути этой машины
+compile_commands.json
+gui/compile_commands.json
+__pycache__/
+*.pyc
