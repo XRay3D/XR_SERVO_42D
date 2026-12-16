@@ -5,6 +5,8 @@
 #include "hw_const.hpp"
 #include "params.hpp"
 #include "scope.hpp"
+#include "xrbus.hpp"
+#include <bit>
 #include <memory>
 
 Ctl g_ctl;
@@ -247,6 +249,10 @@ void Ctl::drive_start(State s)
     want_f_     = 0.0f;
     iq_limited_ = 0;
     sync_command();
+    if (xrbus::bus_mode()) { // задание шины продолжается от фактического положения
+        xrbus::g_xrbus.restart(pos_bus());
+        bus_rem_ = 0;
+    }
     open_i_  = 0.0f;
     resync_  = false;
     err_cnt_ = uv_cnt_ = mag_cnt_ = par_cnt_ = 0;
@@ -419,8 +425,14 @@ int32_t TestGen::tick(const Cfg &c, TestReq rq, int limited, float w_act, float 
 void Ctl::fast_command()
 {
     const State st = state;
+    // XRbus: задание шины идёт каждый период — часы и отрезки живут и при выключенном моторе.
+    const int32_t bus_d = xrbus::bus_mode() ? xrbus::g_xrbus.advance(bus_now) : 0;
     if (st != State::run && st != State::open)
         return;
+    if (xrbus::bus_mode() && st == State::run && xrbus::g_xrbus.lost(bus_now)) {
+        fault_enter(flt::BUS_LOST);
+        return;
+    }
     const Cfg &c = cfg();
 
     TestReq rq = req_test.get() != TestReq::none ? req_test.take() : TestReq::none;
@@ -461,15 +473,32 @@ void Ctl::fast_command()
     const int32_t sub = cmdf.sub;
     const int32_t tn  = test.tick(c, rq, iq_limited_, obs.w * static_cast<float>(c.steps_rev), leg_dec_);
     const Test    tm  = test.mode;
-    if (step_delta == 0 && step_in_.off == 0 && tn == 0 && test_sub_ == 0 && tm == Test::off) {
+    // Задание шины: 1/256 шага → 1/sub шага (sub — степень двойки), остаток копится.
+    int32_t bus_in = 0;
+    if (bus_d != 0 || bus_rem_ != 0) {
+        const int     shift = 8 - std::countr_zero(static_cast<uint32_t>(sub));
+        const int32_t v     = bus_d + bus_rem_;
+        bus_in   = v >> shift;
+        bus_rem_ = v - bus_in * (1 << shift);
+    }
+    if (step_delta == 0 && step_in_.off == 0 && tn == 0 && test_sub_ == 0 && tm == Test::off && bus_in == 0) {
         step_in_.idle(); // стоянка: ни шагов, ни хода — задание не меняется
         cmdf.update(0);
         return;
     }
     const float   tf  = tm == Test::move || tm == Test::jog || tm == Test::cog ? static_cast<float>(test.dir) * test.frac : 0.0f;
     const auto    ts  = static_cast<int32_t>(tf * static_cast<float>(sub));
-    cmdf.update(step_in_.update(step_delta * c.dir_sign, step_age_, sub) + tn * sub + ts - test_sub_);
+    cmdf.update(step_in_.update(step_delta * c.dir_sign, step_age_, sub) + tn * sub + ts - test_sub_ + bus_in * c.dir_sign);
     test_sub_ = ts;
+}
+
+int32_t Ctl::pos_bus() const
+{
+    const Cfg     &c     = cfg();
+    const uint64_t scale = static_cast<uint64_t>(c.steps_rev) * 256u;
+    const uint64_t turns = static_cast<uint64_t>(static_cast<int64_t>(obs.rev)) * scale +
+                           ((static_cast<uint64_t>(obs.th.q) * scale) >> 32);
+    return static_cast<int32_t>(static_cast<uint32_t>(turns) * static_cast<uint32_t>(c.dir_sign));
 }
 
 PwmDuty Ctl::run_step(const Cfg &c, bool servo)
@@ -990,6 +1019,15 @@ PwmDuty Ctl::fast_end(uint16_t enc_raw_, bool parity_ok, bool no_mag)
     // управлением, — без возврата: мост закорочен или ведёт нулевой ток).
     p_bus = state == State::run ? -(foc.vd * foc.id + foc.vq * foc.iq) : 0.0f;
     regen_avg += c.d2_alpha * (std::max(p_bus - BOARD_W, 0.0f) - regen_avg);
+
+    // XRbus: состояние и положение для ответа мастеру.
+    if (xrbus::bus_mode()) {
+        const State now = state;
+        const auto  bits = static_cast<uint8_t>((now == State::run ? xrbus::st::OP : 0u) |
+                                                (now == State::fault ? xrbus::st::FAULT : 0u) |
+                                                (in_pos ? xrbus::st::IN_POS : 0u) | (calibrated ? xrbus::st::CAL : 0u));
+        xrbus::g_xrbus.snapshot(bits, pos_bus());
+    }
 
     if (g_scope.active())
         g_scope.tick();

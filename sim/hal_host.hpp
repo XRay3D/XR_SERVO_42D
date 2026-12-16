@@ -13,6 +13,8 @@ extern bool     led, alarm;
 extern float    temp_c;
 extern bool     service;
 extern bool     wdt_reset;
+extern int      hsi_trim;    // подстройка HSI модели (16 — заводская точка)
+extern double   hsi_step;    // отклик часов на шаг подстройки, доля (знак — тоже модели)
 extern int      reboot;      // переход в загрузчик: 0 нет, 1 перезапуск прошивки, 2 ждать обновления
 extern uint8_t  boot_addr;   // адрес Modbus, переданный загрузчику
 extern bool     step_rising;

@@ -6,6 +6,8 @@
 // Отсюда задержка в 1,5 периода между замером и серединой импульса с новым напряжением.
 #pragma once
 #include "core/ctl.hpp"
+#include "core/xrbus.hpp"
+#include "hal_host.hpp"
 #include "motor_model.hpp"
 
 struct Rig {
@@ -18,6 +20,13 @@ struct Rig {
     bool     use_app   = false;  // раз в миллисекунду вызывать фон (app::poll)
     double   ms_acc    = 0.0;
     bool     parity_error = false; // подмешать ошибку чётности энкодера
+    // Часы узла XRbus: тики xrbus::TICK_HZ, идут в bus_ratio раз быстрее модели (ошибка HSI).
+    double   bus_ratio = 1.0;
+    double   bus_ticks = 0.0;
+    // Время узла через dt секунд модели от начала текущего периода.
+    uint32_t bus_time(double dt = 0.0) const;
+    // С подстройкой HSI (host::hsi_trim, отклик на шаг — host::hsi_step).
+    double   clock_ratio() const { return bus_ratio * (1.0 + (host::hsi_trim - 16) * host::hsi_step); }
 
     // Стенд без фона: параметры — текущие g_par, конфигурация контура строится здесь.
     void init_bare();

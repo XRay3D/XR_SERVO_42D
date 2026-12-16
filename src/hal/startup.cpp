@@ -97,6 +97,8 @@ WEAK_HANDLER(EXTI9_5_IRQHandler);
 WEAK_HANDLER(I2C1_EV_IRQHandler);
 WEAK_HANDLER(I2C1_ER_IRQHandler);
 WEAK_HANDLER(USART1_IRQHandler);
+WEAK_HANDLER(EXTI15_10_IRQHandler); // сборка «шина»: начало кадра (bus485.cpp)
+WEAK_HANDLER(TIM5_IRQHandler);      // сборка «шина»: расписание кадра
 
 using Handler = void (*)();
 
@@ -130,6 +132,8 @@ union Vector {
     v[16 + I2C1_EV_IRQn] = I2C1_EV_IRQHandler;
     v[16 + I2C1_ER_IRQn] = I2C1_ER_IRQHandler;
     v[16 + USART1_IRQn]  = USART1_IRQHandler;
+    v[16 + EXTI15_10_IRQn] = EXTI15_10_IRQHandler;
+    v[16 + TIM5_IRQn]      = TIM5_IRQHandler;
     return v;
 }();
 

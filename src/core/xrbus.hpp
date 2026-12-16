@@ -1,0 +1,157 @@
+// XRbus — узел шины на приводе (doc/xrbus.md): часы шины, достройка задания между кадрами,
+// почтовый ящик, состояние для ответа.
+//
+// Кто что вызывает:
+//   reply_slot()  — прерывание по первым двум байтам кадра: есть ли окно ответа и когда;
+//   reply()       — по заголовку кадра: готовый ответ (собран после прошлого кадра), его в своё
+//                   окно отправит аппаратура (сравнение таймера → DMA);
+//   build_reply() — сразу после on_frame(): ответ к следующему окну, в запасной буфер;
+//   on_frame()  — низкоприоритетное прерывание (кадр целиком, время его начала): CRC, задание,
+//                 почтовый ящик. Быстрый контур его прерывает: разбор с CRC — до 16 мкс;
+//   advance()   — быстрый контур, каждый период: приращение задания, 1/256 шага;
+//   restart()   — быстрый контур при включении мотора по шине;
+//   snapshot()  — быстрый контур: состояние привода и положение для ответа;
+//   poll()      — фон: запросы почтового ящика (регистры — те же, что у Modbus).
+// Время — тики таймера узла (TICK_HZ), счёт по модулю 2³².
+#pragma once
+#include "xrbus_proto.hpp"
+#include "util.hpp"
+
+namespace xrbus {
+
+inline constexpr uint32_t TICK_HZ     = 32'000'000;
+inline constexpr int32_t  ALIGN_TOL   = 4 * 256; // включение — при |задание − положение| ≤ 4 шага
+inline constexpr unsigned LOST_CYCLES = 3;       // столько циклов без кадра — авария
+inline constexpr uint32_t PERIOD_MIN  = TICK_HZ / 10'000; // 100 мкс
+inline constexpr uint32_t PERIOD_MAX  = TICK_HZ / 100;    // 10 мс
+// За концом отрезка задание продолжается по тому же наклону до прихода следующего кадра: он
+// принимается целиком только к своему концу (до 0,22 цикла при 8 осях и 1 кГц). Дальше —
+// стоит: кадр пропал.
+inline constexpr float    EXTRAP_MAX  = 0.35f;
+// Подстройка HSI по периоду мастера (он сообщает его в кадрах без запроса ящика).
+inline constexpr uint32_t CLOCK_WINDOW  = TICK_HZ;  // уход часов — по засечкам кадров через ~1 с
+inline constexpr float    CLOCK_ERR_MAX = 0.05f;    // больше — не верим (период мастера не тот)
+// Шаг подстройки и его знак узнаются по отклику: по документам им верить нельзя (RCC HSITRIM на
+// плате — около −1 % на шаг вместо обещанных 0,18 %, 16.12.2026). Первый шаг — пробный, одиночный.
+inline constexpr float    HSI_GAIN_MIN  = 0.0003f;  // отклик на шаг меньше — подстройка не действует
+inline constexpr float    HSI_GAIN_MAX  = 0.03f;
+inline constexpr float    CLOCK_DEADBAND = 0.0015f; // пока шаг не известен
+inline constexpr int      HSI_STEPS_MAX = 4;        // шагов за одно окно
+
+// Сборка с заданием по шине. На ПК — переключатель для тестов.
+#if defined(HOST_BUILD)
+inline bool g_host_bus_mode = false;
+inline bool bus_mode() { return g_host_bus_mode; }
+#elif defined(XR_BUS)
+constexpr bool bus_mode() { return true; }
+#else
+constexpr bool bus_mode() { return false; }
+#endif
+
+// Время начала окна ответа узла от начала кадра, тики.
+constexpr uint32_t reply_delay(unsigned n, unsigned node)
+{
+    return static_cast<uint32_t>(static_cast<uint64_t>(reply_offset_bytes(n, node)) * BYTE_NS * TICK_HZ / 1'000'000'000u);
+}
+
+class Slave {
+public:
+    // byte_ticks — длительность байта линии в тиках (10 бит при скорости обмена).
+    void config(uint8_t node, uint32_t byte_ticks = TICK_HZ / (BAUD / 10));
+    uint8_t node() const { return node_; }
+
+    // По второму байту кадра (HDR) — отвечать ли и когда. Отвечает, только если номер кадра
+    // идёт следом за последним разобранным: испорченный заголовок не должен сдвинуть окно на
+    // чужое. CRC самого кадра к этому моменту ещё не проверена — ответ из прошлого состояния.
+    bool reply_slot(uint8_t hdr, uint32_t t0, uint32_t &at) const;
+    // Ответ из текущего состояния — в запасной буфер, затем буферы меняются местами: передача,
+    // начатая из прежнего, его дочитает. Возвращает новый ответ.
+    std::span<const uint8_t, REPLY_LEN> build_reply();
+    std::span<const uint8_t, REPLY_LEN> reply() const { return rbuf_[front_.get()]; }
+    // Кадр от SYNC до CRC, t0 — время спада старт-бита SYNC. false — CRC не сошлась.
+    bool on_frame(std::span<const uint8_t> frame, uint32_t t0);
+
+    // Быстрый контур: приращение задания к моменту now, 1/256 шага.
+    int32_t advance(uint32_t now);
+    // Включение мотора по шине: задание продолжается от фактического положения pos.
+    void restart(int32_t pos);
+    // Кадров нет дольше LOST_CYCLES циклов.
+    bool lost(uint32_t now) const;
+    // Состояние привода для ответа (биты OP, FAULT, IN_POS, CAL) и положение, 1/256 шага.
+    void snapshot(uint8_t drive_bits, int32_t pos)
+    {
+        drive_bits_ = drive_bits;
+        pos_        = pos;
+    }
+    // Биты, которые ставит фон (EN, ALIGN).
+    void set_app_bits(uint8_t bits) { app_bits_ = bits; }
+
+    // Фон.
+    void    poll();
+    bool    ena() const { return ena_; }     // мастер просит включить узел (и кадры идут)
+    bool    active() const { return active_; } // кадры идут
+    int32_t target() const { return target_; } // последнее задание из кадра
+    int32_t position() const { return pos_; }  // фактическое положение (из snapshot)
+    // Фон раз в миллисекунду: кадров нет дольше LOST_CYCLES циклов — узел в INIT.
+    void    tick_ms(uint32_t now);
+    float   period() const { return period_; } // оценка цикла мастера, тики; 0 — не знаем
+    // Фон: часы узла против кварца мастера. Раз в CLOCK_WINDOW — сколько шагов подстройки HSI
+    // сделать, 0 — не нужно или не по чему. Сделанные (с учётом пределов) — в clock_applied().
+    int     clock_tick();
+    void    clock_applied(int steps);
+    float   hsi_gain() const { return gain_; } // отклик часов на шаг подстройки, доля; 0 — не известен
+    uint32_t nominal_ns() const { return nominal_ns_; } // период мастера по его слову, нс; 0 — не сообщён
+    float   clock_err() const { return clock_err_; }   // уход часов узла: + — спешат, доля
+
+    // Счётчики для отладки.
+    uint32_t frames = 0, bad_frames = 0, missed = 0;
+
+private:
+    struct Staged { // кадр, переданный быстрому контуру
+        uint32_t t0;
+        int32_t  target;
+    };
+
+    uint8_t  node_ = 1;
+    uint32_t byte_ticks_ = TICK_HZ / (BAUD / 10);
+    // Приём (пишет прерывание приёма).
+    Shared<uint32_t> seq_;      // счётчик принятых кадров узла
+    Staged   staged_{};
+    bool     ena_ = false, active_ = false;
+    int32_t  target_ = 0;
+    uint32_t last_rx_t0_ = 0;
+    uint32_t nominal_ns_ = 0;    // период мастера из кадров без запроса ящика
+    std::array<std::array<uint8_t, REPLY_LEN>, 2> rbuf_{};
+    Shared<uint8_t> front_{ 0 };
+    Shared<uint8_t> last_seq_{ 0xFF }; // номер последнего разобранного кадра; 0xFF — не было
+    // Почтовый ящик: запрос (пишет прерывание) и итог (пишет фон).
+    Mailbox  req_{};
+    bool     req_new_ = false;
+    bool     mbx_flag_ = false, mbx_err_ = false;
+    uint16_t mbx_val_ = 0;
+    // Состояние привода (пишет быстрый контур и фон).
+    uint8_t  drive_bits_ = 0, app_bits_ = 0;
+    int32_t  pos_ = 0;
+    // Быстрый контур: отрезок задания и часы.
+    uint32_t seen_ = 0;          // последний обработанный seq_
+    bool     have_ = false;      // задание есть
+    uint32_t seg_t0_ = 0, last_t0_ = 0;
+    int32_t  prev_ = 0, cur_ = 0, fed_ = 0;
+    float    period_ = 0.0f;     // тики
+    float    inv_period_ = 0.0f;
+    // Часы (фон): окно оценки ухода и поправка окон ответа.
+    bool     ref_ok_ = false;
+    uint32_t ref_t0_ = 0;
+    float    clock_err_ = 0.0f;
+    float    slot_scale_ = 1.0f; // тиков узла на тик мастера (окна ответа — по часам мастера)
+    float    gain_ = 0.0f;       // отклик на шаг подстройки
+    float    err_before_ = 0.0f; // уход до последнего шага
+    int      pending_ = 0;       // последний шаг, отклик на который ещё не измерен
+    bool     trim_dead_ = false; // подстройка не действует
+
+    int32_t at(uint32_t t) const; // задание по прямой в момент t
+};
+
+extern Slave g_xrbus;
+
+} // namespace xrbus

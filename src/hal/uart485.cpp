@@ -121,6 +121,12 @@ extern "C" void USART1_IRQHandler()
 
 namespace hal {
 
+uint32_t bus_isr_max(unsigned &kind)
+{
+    kind = 0;
+    return 0;
+}
+
 unsigned uart_rx_frame(std::span<uint8_t> buf)
 {
     using namespace board;

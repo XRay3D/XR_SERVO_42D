@@ -22,6 +22,7 @@ set(CORE_SRC
     src/core/ssd1306.cpp
     src/core/ui.cpp
     src/core/app.cpp
+    src/core/xrbus.cpp
 )
 
 # Без исключений, RTTI и кучи — одинаково для прошивки и для тестов.
@@ -50,35 +51,45 @@ if(CMAKE_CROSSCOMPILING)
         src/main.cpp
     )
 
+    # Две сборки из одного ядра (doc/xrbus.md): вход STEP/DIR и задание по шине XRbus. У второй
+    # вместо счёта шагов и Modbus-драйвера по байту — bus485.cpp.
+    set(HAL_SRC_BUS ${HAL_SRC})
+    list(REMOVE_ITEM HAL_SRC_BUS src/hal/stepdir.cpp src/hal/uart485.cpp)
+    list(APPEND HAL_SRC_BUS src/hal/bus485.cpp)
+
     add_executable(xr_servo_42d.elf ${CORE_SRC} ${HAL_SRC})
-    target_include_directories(xr_servo_42d.elf PRIVATE src)
+    add_executable(xr_servo_42d_bus.elf ${CORE_SRC} ${HAL_SRC_BUS})
+    target_compile_definitions(xr_servo_42d_bus.elf PRIVATE XR_BUS=1)
+    foreach(fw xr_servo_42d xr_servo_42d_bus)
+    target_include_directories(${fw}.elf PRIVATE src)
     # Заголовки производителя — как системные: их предупреждения не показываются.
-    target_include_directories(xr_servo_42d.elf SYSTEM PRIVATE vendor/n32l40x vendor/cmsis)
-    target_compile_definitions(xr_servo_42d.elf PRIVATE
+    target_include_directories(${fw}.elf SYSTEM PRIVATE vendor/n32l40x vendor/cmsis)
+    target_compile_definitions(${fw}.elf PRIVATE
         N32L40X FW_VERSION=${FW_VERSION} APP_LOAD_ADDR=${APP_BASE}
         $<$<BOOL:${KEEP_SWD}>:KEEP_SWD=1>)
     # -Wdouble-promotion: случайный double на МК без FPU двойной точности — это программная
     # арифметика в быстром контуре.
     # -ffp-contract=off: «склеенное» умножение со сложением на Cortex-M4 идёт три такта, а
     # умножение и сложение порознь — два; заодно счёт на плате совпадает со счётом в тестах на ПК.
-    target_compile_options(xr_servo_42d.elf PRIVATE ${WARN_FLAGS} -Wdouble-promotion -ffp-contract=off)
-    target_link_options(xr_servo_42d.elf PRIVATE
+    target_compile_options(${fw}.elf PRIVATE ${WARN_FLAGS} -Wdouble-promotion -ffp-contract=off)
+    target_link_options(${fw}.elf PRIVATE
         -T${CMAKE_SOURCE_DIR}/ld/n32l403kb.ld
         -Wl,--defsym=APP_BASE=${APP_BASE}
-        -Wl,-Map=${CMAKE_BINARY_DIR}/xr_servo_42d.map
+        -Wl,-Map=${CMAKE_BINARY_DIR}/${fw}.map
         -Wl,--gc-sections -Wl,--print-memory-usage -Wl,--no-warn-rwx-segments)
-    set_target_properties(xr_servo_42d.elf PROPERTIES LINK_DEPENDS ${CMAKE_SOURCE_DIR}/ld/n32l403kb.ld)
+    set_target_properties(${fw}.elf PROPERTIES LINK_DEPENDS ${CMAKE_SOURCE_DIR}/ld/n32l403kb.ld)
     # Оптимизация при компоновке: части быстрого контура лежат в разных файлах (ядро и драйвер
     # прерывания), без неё между ними остаются вызовы с сохранением регистров. На стенде
     # (tools/fastloop_emu.py) это 6 % длительности контура. -ffast-math пробовали: ещё 1 %,
     # но пропадают проверки на NaN и счёт расходится с тестами на ПК — не включать.
-    set_target_properties(xr_servo_42d.elf PROPERTIES INTERPROCEDURAL_OPTIMIZATION ON)
+    set_target_properties(${fw}.elf PROPERTIES INTERPROCEDURAL_OPTIMIZATION ON)
 
-    add_custom_command(TARGET xr_servo_42d.elf POST_BUILD
-        COMMAND ${CMAKE_OBJCOPY} -O binary xr_servo_42d.elf xr_servo_42d.bin
-        COMMAND ${CMAKE_OBJCOPY} -O ihex   xr_servo_42d.elf xr_servo_42d.hex
-        COMMAND ${CMAKE_SIZE} xr_servo_42d.elf
+    add_custom_command(TARGET ${fw}.elf POST_BUILD
+        COMMAND ${CMAKE_OBJCOPY} -O binary ${fw}.elf ${fw}.bin
+        COMMAND ${CMAKE_OBJCOPY} -O ihex   ${fw}.elf ${fw}.hex
+        COMMAND ${CMAKE_SIZE} ${fw}.elf
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    endforeach()
 
     # ---------------------------------------------------------------- загрузчик
     add_executable(xr_servo_42d_boot.elf src/boot/boot_main.cpp src/boot/loader.cpp src/hal/clock.cpp)
@@ -98,9 +109,11 @@ if(CMAKE_CROSSCOMPILING)
         COMMAND ${CMAKE_OBJCOPY} -O ihex xr_servo_42d_boot.elf xr_servo_42d_boot.hex
         COMMAND ${CMAKE_COMMAND} -DOUT=xr_servo_42d_full.hex -DIN1=xr_servo_42d_boot.hex -DIN2=xr_servo_42d.hex
                 -P ${CMAKE_SOURCE_DIR}/cmake/merge_hex.cmake
-        DEPENDS xr_servo_42d_boot.elf xr_servo_42d.elf
+        COMMAND ${CMAKE_COMMAND} -DOUT=xr_servo_42d_bus_full.hex -DIN1=xr_servo_42d_boot.hex -DIN2=xr_servo_42d_bus.hex
+                -P ${CMAKE_SOURCE_DIR}/cmake/merge_hex.cmake
+        DEPENDS xr_servo_42d_boot.elf xr_servo_42d.elf xr_servo_42d_bus.elf
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-        BYPRODUCTS xr_servo_42d_full.hex xr_servo_42d_boot.hex)
+        BYPRODUCTS xr_servo_42d_full.hex xr_servo_42d_bus_full.hex xr_servo_42d_boot.hex)
 else()
     # ------------------------------------------------------------ ПК: тесты и модель
     enable_testing()
@@ -135,7 +148,7 @@ else()
     target_link_libraries(test_boot PRIVATE core)
     add_test(NAME boot COMMAND test_boot)
 
-    foreach(t units modbus ui loop regen)
+    foreach(t units modbus ui loop regen xrbus)
         add_executable(test_${t} tests/test_${t}.cpp)
         target_compile_options(test_${t} PRIVATE ${WARN_FLAGS})
         target_link_libraries(test_${t} PRIVATE simlib)

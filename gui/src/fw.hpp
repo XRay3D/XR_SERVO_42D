@@ -188,6 +188,7 @@ inline QString fault_text(unsigned bit)
         "смещение усилителя тока вне допуска",
         "быстрый контур не уложился в период ШИМ",
         "перезагрузка от сторожевого таймера",
+        "шина XRbus: кадры мастера перестали приходить",
     };
     static_assert(std::size(NAMES) == ctl::flt::COUNT);
     return bit < std::size(NAMES) ? QString::fromUtf8(NAMES[bit]) : u"бит %1"_s.arg(bit);

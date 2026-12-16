@@ -13,6 +13,8 @@ bool     led, alarm;
 float    temp_c = 30.0f;
 bool     service;
 bool     wdt_reset;
+int      hsi_trim = 16;
+double   hsi_step = 0.0025;
 int      reboot;
 uint8_t  boot_addr;
 bool     step_rising;
@@ -46,6 +48,8 @@ void reset()
     temp_c    = 30.0f;
     service   = false;
     wdt_reset = false;
+    hsi_trim  = 16;
+    hsi_step  = 0.0025;
     reboot    = 0;
     flash_fail = 0;
     oled_on    = false;
@@ -119,6 +123,19 @@ bool     enter_boot(bool stay, uint8_t addr)
 bool     reset_by_watchdog() { return host::wdt_reset; }
 void     watchdog_kick() {}
 unsigned cpu_load_permille() { return 0; }
+uint32_t cpu_end_max() { return 0; }
+uint32_t cpu_body_max() { return 0; }
+unsigned hsi_trim(int delta)
+{
+    host::hsi_trim = std::clamp(host::hsi_trim + delta, 0, 31);
+    return static_cast<unsigned>(host::hsi_trim);
+}
+
+uint32_t bus_isr_max(unsigned &kind)
+{
+    kind = 0;
+    return 0;
+}
 
 void oled_reset(bool) {}
 bool oled_busy() { return false; }

@@ -1,4 +1,5 @@
 #include "app.hpp"
+#include "xrbus.hpp"
 #include "ctl.hpp"
 #include "enc_lut.hpp"
 #include "hal/hal.hpp"
@@ -380,6 +381,8 @@ uint16_t init()
 
     if (hal::reset_by_watchdog())
         g_ctl.req_fault.fetch_or(ctl::flt::WATCHDOG);
+    if (xrbus::bus_mode()) // номер узла шины — адрес Modbus
+        xrbus::g_xrbus.config(static_cast<uint8_t>(g_par[P_MB_ADDR]), xrbus::TICK_HZ / (params::baud() / 10));
 
     ui::init();
     return ar;
@@ -394,12 +397,32 @@ void poll()
     g_status.dirty = g_par_gen != s_gen_saved;
 
     // Вход EN. Уровень вывода МК: высокий — оптрон выключен (вход не подключён или не активен).
-    const unsigned mode = g_par[P_EN_MODE];
-    const bool     en   = mode == 2 || hal::en_pin() == (mode == 1);
-    if (en && !s_en_prev && g_par[P_EN_CLR])
-        g_ctl.req_clear.fetch_or(ctl::flt::ALL); // включение по EN сбрасывает аварию
+    const unsigned mode  = g_par[P_EN_MODE];
+    const bool     en_in = mode == 2 || hal::en_pin() == (mode == 1);
+    bool           en    = en_in;
+    if (xrbus::bus_mode()) {
+        // XRbus: мотор включает мастер (бит ENA), вход EN платы — аппаратное «И». Включение — только
+        // если задание мастера рядом с фактическим положением: иначе ось прыгнула бы.
+        auto &bus = xrbus::g_xrbus;
+        bus.tick_ms(g_ctl.bus_now);
+        if (const int trim = bus.clock_tick(); trim != 0) { // HSI — по кварцу мастера
+            const auto was = static_cast<int>(hal::hsi_trim(0));
+            bus.clock_applied(static_cast<int>(hal::hsi_trim(trim)) - was);
+        }
+        en             = en_in && bus.ena();
+        bool far       = false;
+        if (en && !g_ctl.drive_on()) {
+            const auto d = static_cast<int32_t>(static_cast<uint32_t>(bus.target()) - static_cast<uint32_t>(bus.position()));
+            far          = d > xrbus::ALIGN_TOL || d < -xrbus::ALIGN_TOL;
+            en           = !far;
+        }
+        bus.set_app_bits(static_cast<uint8_t>((en_in ? xrbus::st::EN : 0u) | (far ? xrbus::st::ALIGN : 0u)));
+        bus.poll();
+    }
+    if (en && !s_en_prev && (g_par[P_EN_CLR] || xrbus::bus_mode()))
+        g_ctl.req_clear.fetch_or(ctl::flt::ALL); // включение по EN (по шине — бит ENA) сбрасывает аварию
     s_en_prev        = en;
-    g_status.enabled = en;
+    g_status.enabled = en_in;
     g_ctl.req_enable = en && !s_hold;
 
     if (s_job != Job::none)

@@ -1,0 +1,243 @@
+#include "xrbus.hpp"
+#include "hal/hal.hpp"
+#include "regs.hpp"
+#include <algorithm>
+#include <cmath>
+
+namespace xrbus {
+
+Slave g_xrbus;
+
+void Slave::config(uint8_t node, uint32_t byte_ticks)
+{
+    hal::IrqLock lock;
+    node_       = node;
+    byte_ticks_ = byte_ticks;
+    ena_     = false;
+    active_  = false;
+    req_new_ = false;
+    have_    = false;
+    last_seq_ = 0xFF;
+    period_ = inv_period_ = 0.0f;
+    nominal_ns_ = 0;
+    ref_ok_     = false;
+    clock_err_  = 0.0f;
+    slot_scale_ = 1.0f;
+    pending_    = 0;
+    gain_       = 0.0f;
+    trim_dead_  = false;
+    build_reply();
+}
+
+bool Slave::reply_slot(uint8_t hdr, uint32_t t0, uint32_t &at) const
+{
+    const unsigned n    = hdr & 0x0Fu;
+    const uint8_t  last = last_seq_.get();
+    if (n < 1 || n > MAX_AXES || node_ < 1 || node_ > n || last > 0x0F || (hdr >> 4) != ((last + 1u) & 0x0Fu))
+        return false;
+    at = t0 + static_cast<uint32_t>(static_cast<float>(reply_offset_bytes(n, node_) * byte_ticks_) * slot_scale_ + 0.5f);
+    return true;
+}
+
+std::span<const uint8_t, REPLY_LEN> Slave::build_reply()
+{
+    const auto status = static_cast<uint8_t>(drive_bits_ | app_bits_ | (mbx_flag_ ? st::MBX : 0u) |
+                                             (mbx_err_ ? st::MBX_ERR : 0u));
+    const auto back = static_cast<uint8_t>(front_.get() ^ 1u);
+    encode_reply(node_, { status, pos_, mbx_val_ }, rbuf_[back]);
+    front_ = back;
+    return rbuf_[back];
+}
+
+bool Slave::on_frame(std::span<const uint8_t> frame, uint32_t t0)
+{
+    Cycle c;
+    if (!decode_cycle(frame, c)) {
+        bad_frames++;
+        return false;
+    }
+    frames++;
+    active_     = true;
+    last_rx_t0_ = t0;
+    last_seq_   = c.seq;
+    if (node_ < 1 || node_ > c.n) { // узла в кадре нет
+        ena_ = false;
+        return true;
+    }
+    const unsigned k = node_ - 1u;
+    target_ = c.target[k];
+    ena_    = (c.ena >> k) & 1u;
+    staged_ = { t0, target_ };
+    seq_.fetch_add(1);
+
+    if (c.mbx.node == 0) // ящик свободен: в его полях — период цикла мастера, нс
+        nominal_ns_ = static_cast<uint32_t>(c.mbx.addr) | static_cast<uint32_t>(c.mbx.val) << 16;
+    if (c.mbx.node == node_ && c.mbx.flag != mbx_flag_) {
+        req_     = c.mbx;
+        req_new_ = true;
+    }
+    return true;
+}
+
+int32_t Slave::at(uint32_t t) const
+{
+    if (inv_period_ <= 0.0f)
+        return cur_; // цикл ещё не измерен (мотор в это время по шине не включён)
+    const float f = std::clamp(static_cast<float>(static_cast<int32_t>(t - seg_t0_)) * inv_period_, 0.0f,
+                               1.0f + EXTRAP_MAX);
+    const float d = f * static_cast<float>(static_cast<int32_t>(static_cast<uint32_t>(cur_) - static_cast<uint32_t>(prev_)));
+    return static_cast<int32_t>(static_cast<uint32_t>(prev_) +
+                                static_cast<uint32_t>(static_cast<int32_t>(d + (d >= 0.0f ? 0.5f : -0.5f))));
+}
+
+int32_t Slave::advance(uint32_t now)
+{
+    uint32_t s = seq_.get();
+    if (s != seen_) {
+        // Прерывание приёма приоритетнее быстрого контура: если оно пришло посреди копирования,
+        // копируем ещё раз.
+        Staged st = staged_;
+        if (seq_.get() != s) {
+            s  = seq_.get();
+            st = staged_;
+        }
+        seen_ = s;
+        if (have_) {
+            // Часы шины: период мастера по разности засечек; пропущенные кадры (2…LOST_CYCLES
+            // периода) делятся, выбросы сбрасывают оценку.
+            const auto dt = static_cast<float>(st.t0 - last_t0_);
+            if (period_ <= 0.0f) {
+                if (dt >= static_cast<float>(PERIOD_MIN) && dt <= static_cast<float>(PERIOD_MAX))
+                    period_ = dt;
+            } else {
+                const float r = dt / period_;
+                const auto  m = static_cast<int32_t>(r + 0.5f);
+                if (m >= 1 && m <= static_cast<int32_t>(LOST_CYCLES) && std::fabs(r - static_cast<float>(m)) < 0.1f) {
+                    period_ += (dt / static_cast<float>(m) - period_) * (1.0f / 16.0f);
+                    missed += static_cast<uint32_t>(m - 1);
+                } else {
+                    period_ = 0.0f;
+                }
+            }
+            inv_period_ = period_ > 0.0f ? 1.0f / period_ : 0.0f;
+            prev_       = at(st.t0); // отрезок продолжается от того места, где задание сейчас
+        } else {
+            prev_ = fed_ = st.target;
+        }
+        cur_     = st.target;
+        seg_t0_  = st.t0;
+        last_t0_ = st.t0;
+        have_    = true;
+    }
+    if (!have_)
+        return 0;
+    const int32_t p = at(now);
+    const int32_t d = static_cast<int32_t>(static_cast<uint32_t>(p) - static_cast<uint32_t>(fed_));
+    fed_ = p;
+    return d;
+}
+
+void Slave::restart(int32_t pos) { fed_ = pos; }
+
+bool Slave::lost(uint32_t now) const
+{
+    if (!have_ || period_ <= 0.0f)
+        return false;
+    return static_cast<float>(now - last_t0_) > (static_cast<float>(LOST_CYCLES) + 0.5f) * period_;
+}
+
+void Slave::tick_ms(uint32_t now)
+{
+    if (!active_)
+        return;
+    const float lim = std::max((static_cast<float>(LOST_CYCLES) + 0.5f) * period_, static_cast<float>(TICK_HZ / 100));
+    if (static_cast<float>(now - last_rx_t0_) > lim) {
+        active_ = false;
+        ena_    = false;
+    }
+}
+
+int Slave::clock_tick()
+{
+    const float p   = period_;
+    const float nom = static_cast<float>(nominal_ns_) * (static_cast<float>(TICK_HZ) * 1e-9f); // тики узла при точных часах
+    if (!active_ || p <= 0.0f || nom <= 0.0f || std::fabs(p / nom - 1.0f) > CLOCK_ERR_MAX) {
+        ref_ok_     = false;
+        slot_scale_ = 1.0f;
+        return 0;
+    }
+    slot_scale_ = p / nom;
+    const uint32_t t = last_rx_t0_;
+    if (!ref_ok_) {
+        ref_t0_ = t;
+        ref_ok_ = true;
+        return 0;
+    }
+    const uint32_t dt = t - ref_t0_;
+    if (dt < CLOCK_WINDOW)
+        return 0;
+    // Циклов в окне — по оценке периода (она точна до долей процента, окно — сотни циклов).
+    const float cycles = static_cast<float>(dt) / p;
+    const float m      = std::round(cycles);
+    ref_t0_            = t;
+    if (m < 1.0f || std::fabs(cycles - m) > 0.2f)
+        return 0;
+    // Засечки на концах окна точны до долей мкс: уход часов — до миллионных долей.
+    clock_err_ = static_cast<float>(dt) / (m * nom) - 1.0f;
+    if (std::fabs(clock_err_) > CLOCK_ERR_MAX)
+        return 0;
+    if (pending_ != 0) { // окно целиком после шага: отклик на шаг
+        const float g = (clock_err_ - err_before_) / static_cast<float>(pending_);
+        pending_      = 0;
+        if (std::fabs(g) < HSI_GAIN_MIN)
+            trim_dead_ = true;
+        else if (std::fabs(g) <= HSI_GAIN_MAX)
+            gain_ = g;
+    }
+    if (trim_dead_)
+        return 0;
+    // Шаги — с зоной нечувствительности в 0,6 шага, чтобы не качаться между соседними.
+    if (gain_ == 0.0f) { // шаг не известен: один пробный, знак наугад
+        if (std::fabs(clock_err_) < CLOCK_DEADBAND)
+            return 0;
+        err_before_ = clock_err_;
+        return clock_err_ > 0.0f ? -1 : 1;
+    }
+    const float steps = -clock_err_ / gain_;
+    if (std::fabs(steps) < 0.6f)
+        return 0;
+    err_before_ = clock_err_;
+    return std::clamp(static_cast<int>(std::lround(steps)), -HSI_STEPS_MAX, HSI_STEPS_MAX);
+}
+
+void Slave::clock_applied(int steps)
+{
+    pending_ = steps;
+    ref_ok_  = false; // окно — заново, целиком на новых часах
+}
+
+void Slave::poll()
+{
+    Mailbox m;
+    {
+        hal::IrqLock lock;
+        if (!req_new_)
+            return;
+        m        = req_;
+        req_new_ = false;
+    }
+    uint16_t   v = m.val;
+    regs::Err  e = regs::Err::function;
+    switch (m.op) {
+    case mbx_read_holding:  e = regs::read_holding(m.addr, v); break;
+    case mbx_write_holding: e = regs::write_holding(m.addr, m.val); break;
+    case mbx_read_input:    e = regs::read_input(m.addr, v); break;
+    default:                break;
+    }
+    hal::IrqLock lock;
+    mbx_err_  = e != regs::Err::ok;
+    mbx_val_  = mbx_err_ ? static_cast<uint16_t>(e) : v;
+    mbx_flag_ = m.flag;
+}
+
+} // namespace xrbus

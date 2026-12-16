@@ -66,7 +66,12 @@ inline void regular_group(Fast &f)
     const auto     ia    = static_cast<uint16_t>(ADC->JDAT1);
     const auto     ib    = static_cast<uint16_t>(ADC->JDAT2);
     regular_group(f);
+#ifdef XR_BUS
+    g_ctl.bus_now = bus_time_update(); // задание — по шине (bus485.cpp), STEP/DIR нет
+    const StepSample steps{ 0, 0.0f };
+#else
     const StepSample steps = step_sample(f);
+#endif
 
     // Три куска расчёта — три байта обмена с энкодером.
     bool ok = enc_next();
@@ -82,7 +87,12 @@ inline void regular_group(Fast &f)
     if (static_cast<int32_t>(cyc) < 0)
         cyc += SYSTICK_SPAN;
     // Загрузка: конец расчёта от вершины счётчика, пик со спадом за ≈ 1000 периодов.
-    const uint32_t t = (entry * CYC_PER_TICK + cyc) << 8;
+    const uint32_t end = entry * CYC_PER_TICK + cyc;
+    if (end > f.end_max)
+        f.end_max = end;
+    if (cyc > f.body_max)
+        f.body_max = cyc;
+    const uint32_t t = end << 8;
     f.load  = t >= f.load ? t : f.load - ((f.load - t) >> 10);
     f.entry = static_cast<uint16_t>(entry);
     if (cyc > f.cyc_max)
@@ -126,6 +136,22 @@ float mcu_temp_c()
     // Датчик: −4 мВ/°C, поправка −1,5 °C — из примера производителя.
     const float dv = (static_cast<float>(v30) - static_cast<float>(g_fast.temp_raw)) * (3.3f / 4095.0f);
     return dv / 0.004f + 28.5f;
+}
+
+uint32_t cpu_end_max()
+{
+    using namespace board;
+    const uint32_t v = g_fast.end_max;
+    g_fast.end_max   = 0;
+    return v;
+}
+
+uint32_t cpu_body_max()
+{
+    using namespace board;
+    const uint32_t v = g_fast.body_max;
+    g_fast.body_max  = 0;
+    return v;
 }
 
 unsigned cpu_load_permille()

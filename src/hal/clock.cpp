@@ -1,6 +1,8 @@
 // Тактирование: HSI 16 МГц / 2 × 8 = 64 МГц. Порядок действий повторяет SystemInit и
 // SetSysClock из SDK производителя (system_n32l40x.c) — это проверенная им конфигурация.
 #include "board.hpp"
+#include "hal.hpp"
+#include <algorithm>
 
 namespace board {
 
@@ -92,3 +94,21 @@ void clock_deinit()
 }
 
 } // namespace board
+
+namespace hal {
+
+// RCC_CTRL.HSITRIM на плате давал около −1 % на шаг (16.12.2026) — грубо; тонкая подстройка —
+// AFEC TRIMR1 (N32L40x HSI Frequency Adjustment AppNote: hsi_trim[20:16], hsi_opt[24:21]).
+unsigned hsi_trim(int delta)
+{
+    constexpr uint32_t SHIFT = 16, MASK = 0x1Fu << SHIFT;
+    RCC->APB1PCLKEN |= RCC_APB1PCLKEN_AFECEN;
+    const uint32_t r   = AFEC->TRIMR1;
+    const int      cur = static_cast<int>((r & MASK) >> SHIFT);
+    const int      v   = std::clamp(cur + delta, 0, 31);
+    if (v != cur)
+        AFEC->TRIMR1 = (r & ~MASK) | static_cast<uint32_t>(v) << SHIFT;
+    return static_cast<unsigned>(v);
+}
+
+} // namespace hal

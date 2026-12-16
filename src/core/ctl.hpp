@@ -34,7 +34,8 @@ inline constexpr uint32_t OVERTEMP    = 1u << 6;
 inline constexpr uint32_t ADC_OFFSET  = 1u << 7; // смещение усилителя тока вне допуска
 inline constexpr uint32_t OVERRUN     = 1u << 8; // быстрый контур не уложился в период
 inline constexpr uint32_t WATCHDOG    = 1u << 9; // предыдущий сброс — от сторожевого таймера
-inline constexpr unsigned COUNT       = 10;
+inline constexpr uint32_t BUS_LOST    = 1u << 10; // XRbus: мотор вёл шину, а кадры перестали приходить
+inline constexpr unsigned COUNT       = 11;
 inline constexpr uint32_t ALL         = (1u << COUNT) - 1;
 } // namespace flt
 
@@ -264,6 +265,10 @@ struct Ctl {
     void plan_test_dec(const ctl::Cfg &c);
 
     // АЦП: сырые отсчёты токов и напряжения питания; step_delta — шаги за период.
+    // XRbus: время узла (тики xrbus::TICK_HZ) на момент замера; ставит драйвер до fast_begin().
+    uint32_t bus_now = 0;
+    // Фактическое положение в единицах шины: 1/256 шага Steps/rev, со знаком Dir invert.
+    int32_t pos_bus() const;
     // step_age — доля периода от последнего фронта STEP до замера (смысл есть при step_delta ≠ 0).
     void fast_begin(uint16_t adc_ia, uint16_t adc_ib, uint16_t adc_vbus, int32_t step_delta, float step_age = 0.0f);
     // Задание на период: шаги со входа и от тестового генератора, сглаживание.
@@ -295,6 +300,7 @@ private:
     float    open_i_ = 0.0f;
     bool     resync_ = false; // следующий период: задание — в текущее положение
     float      step_age_ = 0.0f; // доля периода от последнего фронта STEP до замера
+    int32_t    bus_rem_  = 0;    // XRbus: остаток задания мельче 1/sub шага, 1/256 шага
     StepInterp step_in_;         // шаги со входа, достроенные по времени
     int32_t    test_sub_ = 0;    // дробная часть шага тестового генератора, выданная в задание, 1/sub шага
     float    vbus_raw_ = 0.0f, vbus_slope_ = 0.0f;

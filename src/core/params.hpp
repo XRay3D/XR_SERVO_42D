@@ -91,7 +91,8 @@ void set_defaults();
 // Записать значение с проверкой диапазона. drive_on — мотор сейчас включён.
 SetResult set(unsigned id, int32_t value, bool drive_on);
 // Скорости RS485 по номеру параметра MB baud.
-inline constexpr std::array<uint32_t, 8> BAUD_TABLE = { 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600 };
+// 2 000 000 — скорость XRbus (doc/xrbus.md); сборка «шина» работает только на ней.
+inline constexpr std::array<uint32_t, 9> BAUD_TABLE = { 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600, 2000000 };
 // Скорость обмена по значению P_MB_BAUD.
 uint32_t baud();
 

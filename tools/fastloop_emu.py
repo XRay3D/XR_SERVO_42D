@@ -18,6 +18,8 @@
   mark:имя         начать новый участок замера (итоги печатаются по участкам)
   par:имя,имя      напечатать параметры (без имён — все)
   spin:об/с        раскрутить модель мотора извне (вал ведут рукой)
+  poke:ВЫР=ЗНАЧ    записать в переменную прошивки (ВЫР — выражение gdb, например
+                   xrbus::g_xrbus.ena_); ЗНАЧ — число или @ВЫР (значение другой переменной)
 
 Пример:
   fastloop_emu.py --elf ~/build/servo42d-fw/target-swd/xr_servo_42d.elf --data datapages.bin \
@@ -569,6 +571,23 @@ def main():
                 for p in reg['params'] if not arg or p['name'] in arg.split(',')))
         elif op == 'spin':
             m.w_ext = None if arg == 'off' else float(arg)
+        elif op == 'poke':
+            dst, _, src = arg.partition('=')
+            def where(expr):
+                out = subprocess.run(['gdb-multiarch', '-q', '-batch', args.elf, '-ex', f'print/x (unsigned)&({expr})',
+                                      '-ex', f'print sizeof({expr})'], capture_output=True, text=True).stdout
+                v = [l.split('=')[1].strip() for l in out.splitlines() if l.startswith('$')]
+                if len(v) != 2:
+                    sys.exit(f'gdb не нашёл {expr}:\n{out}')
+                return int(v[0], 16), int(v[1])
+            a, n = where(dst)
+            if src.startswith('@'):
+                sa, sn = where(src[1:])
+                val = int.from_bytes(uc.mem_read(sa, sn), 'little')
+            else:
+                val = int(src, 0)
+            uc.mem_write(a, (val & ((1 << (8 * n)) - 1)).to_bytes(n, 'little'))
+            print(f'{period:7d} poke {dst} = {val:#x}')
         else:
             sys.exit(f'неизвестный шаг: {step}')
 

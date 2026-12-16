@@ -3,6 +3,7 @@
 #include "core/enc_lut.hpp"
 #include "core/hw_const.hpp"
 #include "core/params.hpp"
+#include "core/xrbus.hpp"
 #include "hal_host.hpp"
 #include <cmath>
 
@@ -53,6 +54,8 @@ void Rig::tick(int32_t step_delta, float step_age)
     for (int k = 0; k < 4; k++)
         duty[k] = static_cast<double>(duty_next[k]) / pwm_ar;
 
+    g_ctl.bus_now = bus_time();
+    bus_ticks += period * xrbus::TICK_HZ * clock_ratio();
     g_ctl.fast_begin(a, b, v, step_delta, step_age);
     g_ctl.fast_command();
     duty_next = g_ctl.fast_end(enc, !parity_error, m.enc_no_magnet);
@@ -67,6 +70,11 @@ void Rig::tick(int32_t step_delta, float step_age)
             app::poll();
         }
     }
+}
+
+uint32_t Rig::bus_time(double dt) const
+{
+    return static_cast<uint32_t>(static_cast<uint64_t>(bus_ticks + dt * xrbus::TICK_HZ * clock_ratio()));
 }
 
 void Rig::run(double seconds)

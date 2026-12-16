@@ -5,6 +5,7 @@
 #include "hal/hal.hpp"
 #include "params.hpp"
 #include "scope.hpp"
+#include "xrbus.hpp"
 #include <numeric>
 
 static_assert(regs::i_fw_version == boot::I_FW_VERSION, "загрузчик отвечает версией по тому же номеру");
@@ -59,6 +60,15 @@ constexpr std::array<InputDesc, i_count> INPUT_TABLE = { {
     { "scope_nch", "", "число каналов в записи" },
     { "tune_state", "", "команда Tune: 0 не выполнялась, 1 идёт, 2 готово, 3 ошибка" },
     { "tune_result", "(об/с²)/А", "измеренное ускорение на ампер" },
+    { "bus_frames", "", "XRbus: годных кадров мастера (младшие 16 бит)" },
+    { "bus_bad", "", "XRbus: кадров мастера с ошибкой CRC" },
+    { "bus_period", "0,1 мкс", "XRbus: оценка цикла мастера; 0 — не измерен" },
+    { "bus_missed", "", "XRbus: пропущенных кадров" },
+    { "bus_isr", "0,1 мкс", "XRbus: самый долгий обработчик шины с прошлого чтения; биты 14–15 — какой (2 TIM5, 3 USART1; оба ниже быстрого контура)" },
+    { "cpu_end", "0,1 %", "наибольший конец расчёта быстрого контура от начала периода ШИМ с прошлого чтения" },
+    { "cpu_body", "0,1 %", "наибольшая длительность самого расчёта быстрого контура с прошлого чтения (без входа в обработчик), доля периода ШИМ" },
+    { "bus_clk", "0,001 %", "XRbus: уход часов узла от кварца мастера в последнем окне ~1 с (+ — спешат; до подстройки HSI)" },
+    { "hsi_trim", "", "тонкая подстройка HSI (AFEC TRIMR1, 0…31) в младшем байте; в старшем — измеренный отклик часов на шаг, 0,01 %, int8 (0 — ещё не известен)" },
 } };
 
 } // namespace
@@ -206,6 +216,31 @@ Err read_input(uint16_t addr, uint16_t &val)
     case i_scope_nch:    val = g_scope.n_ch; break;
     case i_tune_state:   val = static_cast<uint16_t>(app::g_status.tune); break;
     case i_tune_result:  val = sat_round<uint16_t>(x.ident_accel_per_amp); break;
+    case i_bus_frames:   val = static_cast<uint16_t>(xrbus::g_xrbus.frames); break;
+    case i_bus_bad:      val = static_cast<uint16_t>(xrbus::g_xrbus.bad_frames); break;
+    case i_bus_period:   val = sat_round<uint16_t>(xrbus::g_xrbus.period() * (1e7f / static_cast<float>(xrbus::TICK_HZ))); break;
+    case i_bus_missed:   val = static_cast<uint16_t>(xrbus::g_xrbus.missed); break;
+    case i_cpu_end: {
+        const float period = 4.0f * x.cfg().pwm_ar; // такты ядра: 2·AR отсчётов таймера по 2 такта
+        val = sat_round<uint16_t>(1000.0f * static_cast<float>(hal::cpu_end_max()) / period);
+        break;
+    }
+    case i_bus_clk:  val = static_cast<uint16_t>(sat_round<int16_t>(xrbus::g_xrbus.clock_err() * 1e5f)); break;
+    case i_hsi_trim:
+        val = static_cast<uint16_t>((hal::hsi_trim(0) & 0xFFu) |
+                                    static_cast<uint16_t>(static_cast<uint8_t>(sat_round<int8_t>(xrbus::g_xrbus.hsi_gain() * 1e4f))) << 8);
+        break;
+    case i_cpu_body: {
+        const float period = 4.0f * x.cfg().pwm_ar;
+        val = sat_round<uint16_t>(1000.0f * static_cast<float>(hal::cpu_body_max()) / period);
+        break;
+    }
+    case i_bus_isr: {
+        unsigned       kind = 0;
+        const uint32_t cyc  = hal::bus_isr_max(kind);
+        val = static_cast<uint16_t>(std::min<uint32_t>(cyc * 10u / 64u, 0x3FFF) | (kind & 3u) << 14);
+        break;
+    }
     default:             val = 0; break;
     }
     return Err::ok;

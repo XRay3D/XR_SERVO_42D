@@ -59,7 +59,7 @@
     X(P_MODE,       "Mode",       0,    1,    0,    "",     0, PF_OFF,    G_SYS,   "Servo|Open") \
     X(P_PWM_KHZ,    "PWM freq",   16,   32,   25,   "kHz",  0, PF_REBOOT, G_SYS,   "") \
     X(P_MB_ADDR,    "MB addr",    1,    247,  1,    "",     0, PF_REBOOT, G_SYS,   "") \
-    X(P_MB_BAUD,    "MB baud",    0,    7,    4,    "",     0, PF_REBOOT, G_SYS,   "9600|19200|38400|57600|115200|230400|460800|921600") \
+    X(P_MB_BAUD,    "MB baud",    0,    8,    4,    "",     0, PF_REBOOT, G_SYS,   "9600|19200|38400|57600|115200|230400|460800|921600|2000000") \
     X(P_MB_PARITY,  "MB parity",  0,    2,    0,    "",     0, PF_REBOOT, G_SYS,   "None|Even|Odd") \
     X(P_DISP_SLEEP, "Disp sleep", 0,    3600, 30,   "s",    0, 0,         G_SYS,   "") \
     X(P_BRIGHT,     "Bright",     0,    9,    4,    "",     0, 0,         G_SYS,   "10%|20%|30%|40%|50%|60%|70%|80%|90%|100%") \

@@ -25,12 +25,12 @@ import serial
 MAP = json.loads((pathlib.Path(__file__).parent / "regmap.json").read_text(encoding="utf-8"))
 STATES = ["INIT", "OFF", "RUN", "OPEN", "CAL", "FAULT"]
 FAULTS = ["overcurrent", "overvoltage", "undervoltage", "encoder: no magnet", "encoder: comm", "following error",
-          "overtemperature", "ADC offset", "overrun", "watchdog"]
+          "overtemperature", "ADC offset", "overrun", "watchdog", "bus lost"]
 STATUS_BITS = ["enabled", "drive_on", "fault", "in_pos", "calibrated", "i2t_limit", "dirty", "reboot_needed",
                "service", "test", "busy"]
 EXCEPTIONS = {1: "нет такой функции", 2: "нет такого адреса", 3: "значение вне диапазона",
               4: "ошибка исполнения", 6: "занято"}
-SIGNED = {"pos_err", "speed", "iq", "id", "iq_ref", "temp"}
+SIGNED = {"pos_err", "speed", "iq", "id", "iq_ref", "temp", "bus_clk"}
 
 
 def crc16(data: bytes) -> int:
