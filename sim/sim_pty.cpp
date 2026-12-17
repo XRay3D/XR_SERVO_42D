@@ -70,7 +70,7 @@ const boot::Flash SIM_FLASH{
         uint32_t w;
         std::memcpy(&w, at(addr), 4);
         return w;
-    },
+    },    [] {},
 };
 
 void put32(uint32_t addr, uint32_t w) { std::memcpy(at(addr), &w, 4); }

@@ -10,10 +10,12 @@
 namespace boot {
 
 // Доступ к flash по абсолютным адресам. erase — страница, program — слово (только в стёртое).
+// kick — сброс сторожевого таймера в долгих расчётах (проверка CRC образа — сотни миллисекунд).
 struct Flash {
     bool (*erase)(uint32_t addr);
     bool (*program)(uint32_t addr, uint32_t word);
     uint32_t (*read)(uint32_t addr);
+    void (*kick)();
 };
 
 class Loader {

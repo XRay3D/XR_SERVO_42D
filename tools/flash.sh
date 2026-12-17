@@ -2,6 +2,7 @@
 # Собрать и прошить через CMSIS-DAP (pyOCD с паком Nations).
 #   tools/flash.sh          — сборка target-swd: SWD остаётся включённым, кнопки MENU и NEXT не работают
 #   tools/flash.sh target   — обычная сборка: все кнопки работают, SWD — только первые 3 с после включения
+#   IMAGE=bus tools/flash.sh target — сборка «шина» (xr_servo_42d_bus, XRbus вместо STEP/DIR)
 #   POWER_CYCLE=1 tools/flash.sh — без провода nRST: записать и оставить ядро остановленным;
 #                             новая прошивка запустится после выключения и включения питания
 #   POWER_CYCLE=catch tools/flash.sh — то же, когда на плате обычная сборка (target): скрипт ждёт,
@@ -22,7 +23,11 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 PYOCD=${PYOCD:-$HOME/tools/servo42d-venv/bin/pyocd}
 PACK=${PACK:-$HOME/tools/n32l40x/pack/Nationstech.N32L40x_DFP.1.4.0.pack}
 # Полный образ: загрузчик (0x08000000) и прошивка (0x08002000).
-HEX=$HOME/build/servo42d-fw/$PRESET/xr_servo_42d_full.hex
+case "${IMAGE:-stepdir}" in
+stepdir) HEX=$HOME/build/servo42d-fw/$PRESET/xr_servo_42d_full.hex ;;
+bus) HEX=$HOME/build/servo42d-fw/$PRESET/xr_servo_42d_bus_full.hex ;;
+*) echo "IMAGE: stepdir или bus" >&2; exit 1 ;;
+esac
 # Программатор платы: часть его уникального номера (pyocd list). Без него, когда подключён
 # ещё один программатор (например, ST-LINK отладочной платы), pyOCD спросит, какой брать.
 PROBE=${PROBE:-geehy}

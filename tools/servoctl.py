@@ -290,8 +290,21 @@ def cmd_flash(bus: Bus, args) -> None:
         boot_cmd(bus, [B["write"]] + hi_lo(off) + list(struct.unpack(">%dH" % (len(chunk) // 2), chunk)))
         print("  %3d %%" % ((off + len(chunk)) * 100 // len(img)), end="\r", file=sys.stderr, flush=True)
     print(file=sys.stderr)
-    boot_cmd(bus, [B["finish"]] + hi_lo(len(img)) + hi_lo(zlib.crc32(img)), timeout=3.0)
-    boot_cmd(bus, [B["run"]])
+    try:
+        boot_cmd(bus, [B["finish"]] + hi_lo(len(img)) + hi_lo(zlib.crc32(img)), timeout=3.0)
+        boot_cmd(bus, [B["run"]])
+    except ModbusError as e:
+        # Ответ потерялся, а повтор принял уже запущенный образ: так бывает, когда старый
+        # загрузчик сбросил сторожевой таймер в проверке CRC (0,2 с) и после сброса запустил
+        # записанное. Образ в порядке, если отвечает прошивка; иначе — ошибка записи.
+        try:
+            ver = fw_version(bus)
+        except ModbusError:
+            raise e
+        if is_boot(ver):
+            raise
+        print("ответ загрузчика потерялся (%s), но прошивка уже работает; "
+              "проверьте аварию watchdog (cmd clear_fault)" % e, file=sys.stderr)
     t0 = time.time()
     while time.time() - t0 < 5:
         time.sleep(0.3)

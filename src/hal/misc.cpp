@@ -78,6 +78,20 @@ bool enter_boot(bool stay, uint8_t addr)
     }
     SysTick->CTRL = 0;
     SCB->ICSR     = SCB_ICSR_PENDSTCLR_Msk;
+
+    // Сторожевой таймер (остановить его нельзя) — на самый долгий период, ≈ 26 с: загрузчики,
+    // уже записанные на платы, не сбрасывают его в проверке CRC образа (≈ 0,2 с при периоде
+    // 0,25 с), и на платах с работающим таймером запись по RS485 кончалась сбросом и аварией
+    // watchdog (17.12.2026). Прошивка при запуске возвращает 0,25 с (misc_init).
+    IWDG->KEY = 0xAAAA;
+    IWDG->KEY = 0x5555;
+    for (uint32_t n = 100000; (IWDG->STS & (IWDG_STS_PVU | IWDG_STS_CRVU)) && n; n--) {
+    }
+    IWDG->PREDIV = 6;
+    IWDG->RELV   = 0xFFF;
+    for (uint32_t n = 100000; (IWDG->STS & (IWDG_STS_PVU | IWDG_STS_CRVU)) && n; n--) {
+    }
+    IWDG->KEY = 0xAAAA;
     EXTI->IMASK   = 0;
     EXTI->PEND    = 0xFFFFFFFFu;
 

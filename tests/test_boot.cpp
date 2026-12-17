@@ -36,6 +36,7 @@ const boot::Flash FLASH{
         std::memcpy(&w, at(a), 4);
         return w;
     },
+    [] {},
 };
 
 constexpr uint8_t ADDR = 7;

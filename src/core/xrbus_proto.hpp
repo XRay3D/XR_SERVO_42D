@@ -11,9 +11,10 @@ namespace xrbus {
 
 inline constexpr uint32_t BAUD       = 2'000'000;
 inline constexpr uint32_t BYTE_NS    = 5'000; // 10 бит при 2 Мбит/с
-// Формат «положение + скорость» в оборотах вала (0xA6 — то же в 1/256 шага Steps/rev,
-// 0xA5 — без скорости): узел и мост разных форматов друг друга не узнают.
-inline constexpr uint8_t  SYNC       = 0xA7;
+// Формат «положение + скорость» в оборотах вала, окно узла 12 байт (0xA7 — окно 10 байт,
+// 0xA6 — положение в 1/256 шага Steps/rev, 0xA5 — без скорости): узел и мост разных форматов
+// друг друга не узнают.
+inline constexpr uint8_t  SYNC       = 0xA8;
 inline constexpr unsigned MAX_AXES   = 8;
 inline constexpr unsigned HDR_LEN    = 8;  // SYNC, HDR, ENA, MBX, MBX_ADDR, MBX_VAL
 inline constexpr unsigned AXIS_LEN   = 6;  // на ось: TARGET int32 + VEL int16
@@ -28,7 +29,10 @@ inline constexpr unsigned REPLY_LEN  = 9;  // STATUS, POS, MBX_VAL, CRC
 // Тишина между концом кадра мастера и первым ответом: узел за это время проверяет CRC кадра
 // (≈ 6 мкс на 64 МГц для 8 осей) и ставит окно ответа.
 inline constexpr unsigned GAP_BYTES  = 3;
-inline constexpr unsigned SLOT_BYTES = 10; // окно узла: ответ и байт тишины
+// Окно узла: ответ и 3 байта тишины. Отпуская линию, передатчик узла даёт провал ~3 мкс — мосту
+// это ложный старт-бит, и приёмник 5 мкс занят мусорным байтом. При одном байте тишины он съедал
+// первый байт ответа следующего узла (17.12.2026, два привода на 2 Мбит/с: 43 % пропусков узла 2).
+inline constexpr unsigned SLOT_BYTES = 12;
 
 constexpr unsigned frame_len(unsigned n) { return HDR_LEN + AXIS_LEN * n + 2; }
 inline constexpr unsigned MAX_FRAME = frame_len(MAX_AXES);
@@ -226,8 +230,8 @@ constexpr bool round_trip()
            !decode_reply(3, rb, wrong); // ответ из чужого окна не сходится
 }
 static_assert(round_trip());
-static_assert(cycle_bytes(4) * BYTE_NS == 385'000, "doc/xrbus.md: 4 оси — 385 мкс");
-static_assert(cycle_bytes(8) * BYTE_NS == 705'000, "doc/xrbus.md: 8 осей — 705 мкс");
+static_assert(cycle_bytes(4) * BYTE_NS == 425'000, "doc/xrbus.md: 4 оси — 425 мкс");
+static_assert(cycle_bytes(8) * BYTE_NS == 785'000, "doc/xrbus.md: 8 осей — 785 мкс");
 } // namespace selftest
 
 } // namespace xrbus

@@ -158,6 +158,8 @@ uint32_t Loader::image_crc() const
     // CRC32 (как crc32_ieee) по первой странице из ОЗУ и остальному образу из flash.
     uint32_t c = 0xFFFFFFFFu;
     for (uint32_t off = 0; off < size_; off += 4) {
+        if (off % PAGE == 0)
+            f_.kick(); // страница — ≈ 2,5 мс на 64 МГц, весь образ — ≈ 0,1 с на проход
         const uint32_t w = off < PAGE ? first_[off / 4] : f_.read(APP_BASE + off);
         for (unsigned b = 0; b < 4; b++)
             c = crc32_update(c, static_cast<uint8_t>(w >> (b * 8)));
@@ -169,6 +171,8 @@ uint32_t Loader::image_crc_flash() const
 {
     uint32_t c = 0xFFFFFFFFu;
     for (uint32_t off = 0; off < size_; off += 4) {
+        if (off % PAGE == 0)
+            f_.kick();
         const uint32_t w = f_.read(APP_BASE + off);
         for (unsigned b = 0; b < 4; b++)
             c = crc32_update(c, static_cast<uint8_t>(w >> (b * 8)));

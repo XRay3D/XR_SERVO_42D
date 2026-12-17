@@ -77,7 +77,9 @@ bool flash_program(uint32_t addr, uint32_t word)
 
 uint32_t flash_read(uint32_t addr) { return *reinterpret_cast<const volatile uint32_t *>(addr); }
 
-constexpr boot::Flash FLASH_OPS{ flash_erase, flash_program, flash_read };
+void wdt_kick() { IWDG->KEY = 0xAAAA; } // если прошивка его запустила
+
+constexpr boot::Flash FLASH_OPS{ flash_erase, flash_program, flash_read, wdt_kick };
 
 // ------------------------------------------------------------------ время
 
