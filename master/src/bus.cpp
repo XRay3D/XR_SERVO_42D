@@ -91,6 +91,16 @@ struct Mbx {
 };
 Mbx s_mbx;
 
+// Сырой обмен (прозрачный режим): кольцо приёма пишет прерывание USART, читает фон.
+volatile bool s_raw = false;
+std::array<uint8_t, 1024> s_raw_rx{};
+volatile unsigned s_raw_head = 0, s_raw_tail = 0;
+volatile uint32_t s_raw_drop = 0;
+uint32_t s_raw_baud = BAUD;
+volatile bool s_raw_tailing = false; // кадр ушёл, линия ещё в «единице»
+uint32_t s_raw_tail_us = 1;
+std::array<uint8_t, 512> s_raw_tx{};
+
 uint32_t s_mon_div = 0;
 std::array<Sample, SAMPLES> s_samples{};
 volatile unsigned s_smp_head = 0, s_smp_tail = 0;
@@ -367,6 +377,19 @@ extern "C" void USART0_IRQHandler()
             s_brk = s_brk + 1;
         else if (st & USART_STAT0_FERR)
             s_ferr = s_ferr + 1;
+        if (s_raw) {
+            // Своё эхо (приёмник модуля и так выключен DE) и перепады при смене передатчика — мимо.
+            if (!brk && !(USART_CTL0(USART0) & USART_CTL0_TCIE)) {
+                const unsigned next = (s_raw_head + 1) % s_raw_rx.size();
+                if (next != s_raw_tail) {
+                    s_raw_rx[s_raw_head] = b;
+                    s_raw_head           = next;
+                } else {
+                    s_raw_drop = s_raw_drop + 1;
+                }
+            }
+            return;
+        }
         RxBuf &rx = s_rx[s_rx_cur];
         if (!brk && rx.cnt < RX_MAX) {
             rx.b[rx.cnt] = b;
@@ -376,6 +399,17 @@ extern "C" void USART0_IRQHandler()
     }
     if ((USART_CTL0(USART0) & USART_CTL0_TCIE) && (st & USART_STAT0_TC)) {
         USART_CTL0(USART0) &= ~USART_CTL0_TCIE;
+        if (s_raw) {
+            // Прозрачный режим: ещё 12 бит (не меньше 100 мкс) «единицы», потом отпустить (TIMER6). Отпущенная линия
+            // на ≈ 3 мкс проваливается в «0»; сразу за стоп-битом узел на 2 Мбит/с принял бы
+            // провал за лишний байт запроса (Modbus кончается паузой — CRC не сошёлся бы), а так
+            // пауза в байт уже закрыла кадр.
+            s_raw_tailing      = true;
+            TIMER_CAR(TIMER6)  = s_raw_tail_us;
+            TIMER_CNT(TIMER6)  = 0;
+            TIMER_CTL0(TIMER6) = TIMER_CTL0_SPM | TIMER_CTL0_UPS | TIMER_CTL0_CEN;
+            return;
+        }
         GPIO_BC(GPIOA) = board::DE_BIT; // кадр ушёл — линия узлам
         if (s_hold && s_running) {      // после окон ответов — снова держать линию
             TIMER_CAR(TIMER6)  = s_hold_us;
@@ -388,6 +422,11 @@ extern "C" void USART0_IRQHandler()
 extern "C" void TIMER6_IRQHandler()
 {
     TIMER_INTF(TIMER6) = ~TIMER_INTF_UPIF;
+    if (s_raw_tailing) {
+        GPIO_BC(GPIOA) = board::DE_BIT;
+        s_raw_tailing  = false;
+        return;
+    }
     if (s_hold && s_running && !(USART_CTL0(USART0) & USART_CTL0_TCIE))
         GPIO_BOP(GPIOA) = board::DE_BIT; // передатчик в «единице»: TX стоит в покое
 }
@@ -476,7 +515,8 @@ bool config(unsigned n, uint32_t period_us, uint32_t baud)
     s_period_us = period_us;
     s_baud      = baud;
     s_hold_us   = hold_us();
-    uart_apply();
+    if (!s_raw) // в прозрачном режиме скорость цикла вступит при его пуске (raw_end)
+        uart_apply();
     TIMER_CAR(TIMER5) = period_us - 1;
     return true;
 }
@@ -490,6 +530,7 @@ bool start()
 {
     if (s_running)
         return true;
+    raw_end(); // прозрачный порт уступает линию циклу
     {
         Lock l;
         s_ena = s_ena_on = 0;
@@ -645,6 +686,84 @@ bool dump_take(Dump &d)
     s_dump_state = DumpState::off;
     return true;
 }
+
+bool raw_begin(uint32_t baud, uint8_t parity)
+{
+    if (s_running || baud < BAUD_MIN || baud > BAUD || parity > 2)
+        return false;
+    while (raw_busy()) {
+    }
+    s_raw = false;
+    USART_CTL0(USART0) = 0;
+    USART_BAUD(USART0) = (board::APB2_HZ + baud / 2) / baud;
+    USART_CTL2(USART0) = USART_CTL2_DENT;
+    // С чётностью — 9 бит в кадре (8 данных и бит чётности), как у Modbus RTU 8E1/8O1.
+    const uint32_t par = parity == 0 ? 0u : (USART_CTL0_WL | USART_CTL0_PCEN | (parity == 1 ? USART_CTL0_PM : 0u));
+    (void)USART_STAT0(USART0);
+    (void)USART_DATA(USART0);
+    s_raw_head = 0;
+    s_raw_tail = 0;
+    s_raw_baud = baud;
+    // Не меньше 100 мкс: заголовок кадра привод разбирает ниже быстрого контура (до десятков
+    // мкс позже), и спад от провала, пришедший раньше, сбрасывает принятый запрос. Ответ привода
+    // Modbus — не раньше ≈ 1 мс после паузы (по тику фона), столкновения нет.
+    s_raw_tail_us = std::max<uint32_t>(100, 12'000'000u / baud);
+    s_raw      = true;
+    USART_CTL0(USART0) = par | USART_CTL0_UEN | USART_CTL0_TEN | USART_CTL0_REN | USART_CTL0_RBNEIE;
+    GPIO_BC(GPIOA) = board::DE_BIT;
+    return true;
+}
+
+void raw_end()
+{
+    if (!s_raw)
+        return;
+    const uint32_t t0 = board::millis();
+    while (raw_busy() && board::millis() - t0 < 50) {
+    }
+    s_raw = false;
+    GPIO_BC(GPIOA) = board::DE_BIT;
+    uart_apply();
+}
+
+bool raw_active() { return s_raw; }
+
+bool raw_busy() { return (USART_CTL0(USART0) & USART_CTL0_TCIE) != 0 || s_raw_tailing; }
+
+bool raw_send(const uint8_t *p, unsigned n)
+{
+    if (!s_raw || raw_busy() || n == 0 || n > s_raw_tx.size())
+        return false;
+    std::copy(p, p + n, s_raw_tx.begin());
+    // Передатчик — за 2 мс до старт-бита (не меньше 20 бит). Отпуская линию после ответа, узел
+    // роняет её на ≈ 3 мкс в «0»; приводы принимают провал за кадр Modbus из одного байта и держат
+    // его до опроса фона (раз в 1 мс), а запрос, пришедший раньше, отбрасывают — терялся каждый
+    // второй запрос (17.12.2026). Пауза «единицы» закрывает обрывок, фон успевает его забрать.
+    GPIO_BOP(GPIOA) = board::DE_BIT;
+    const uint32_t lead = std::max<uint32_t>(static_cast<uint32_t>(20ull * board::CPU_HZ / s_raw_baud), board::CPU_HZ / 500);
+    for (const uint32_t t0 = DWT->CYCCNT; DWT->CYCCNT - t0 < lead;) {
+    }
+    DMA_CHCTL(DMA0, DMA_CH3) &= ~DMA_CHXCTL_CHEN;
+    DMA_INTC(DMA0)             = 0xFu << (4 * 3);
+    DMA_CHMADDR(DMA0, DMA_CH3) = reinterpret_cast<uint32_t>(s_raw_tx.data());
+    DMA_CHCNT(DMA0, DMA_CH3)   = n;
+    USART_STAT0(USART0)        = ~USART_STAT0_TC;
+    DMA_CHCTL(DMA0, DMA_CH3) |= DMA_CHXCTL_CHEN;
+    USART_CTL0(USART0) |= USART_CTL0_TCIE; // конец передачи снимет DE (USART0_IRQHandler)
+    return true;
+}
+
+int raw_getc()
+{
+    if (s_raw_tail == s_raw_head)
+        return -1;
+    const int c = s_raw_rx[s_raw_tail];
+    s_raw_tail  = (s_raw_tail + 1) % s_raw_rx.size();
+    return c;
+}
+
+uint32_t raw_dropped() { return s_raw_drop; }
+
 
 uint8_t take_line_alarm()
 {

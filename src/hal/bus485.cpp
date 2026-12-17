@@ -128,8 +128,10 @@ void arm_exti();
 // Кадр Modbus — фону.
 void modbus_frame()
 {
+    // Короче 4 байт (адрес, функция, CRC) — не Modbus: провал линии, когда соседний узел отпускает
+    // передатчик. Такой обрывок, ожидая фона, отбрасывал бы следующий настоящий запрос.
     const unsigned n = avail();
-    if (!s_mb_len && n > 0) {
+    if (!s_mb_len && n >= 4) {
         for (unsigned k = 0; k < n; k++)
             s_mb[k] = at(k);
         s_mb_len = static_cast<uint16_t>(n);

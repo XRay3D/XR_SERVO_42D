@@ -4,7 +4,7 @@
 #include <cstdarg>
 
 extern "C" {
-#include "cdc_acm_core.h"
+#include "usb_cdc2.h"
 #include "usbd_lld_int.h"
 }
 
@@ -14,17 +14,54 @@ namespace {
 
 usb_dev s_udev;
 
-// Поля обработчика класса меняет прерывание USB — читать только так.
+// Поля портов меняет прерывание USB — читать только так.
 template <class T> T vol(const T &x) { return *static_cast<const volatile T *>(&x); }
 
-std::array<uint8_t, 256>  s_rx{};
-volatile unsigned s_rx_head = 0, s_rx_tail = 0;
-std::array<uint8_t, 4096> s_tx{};
-unsigned s_tx_head = 0, s_tx_tail = 0; // только фон
-std::array<uint8_t, CDC_ACM_DATA_PACKET_SIZE> s_pkt{};
-bool s_rx_armed = false;
+struct PortState {
+    std::array<uint8_t, 512>  rx{};
+    volatile unsigned rx_head = 0, rx_tail = 0;
+    std::array<uint8_t, 4096> tx{};
+    unsigned tx_head = 0, tx_tail = 0; // только фон
+    std::array<uint8_t, CDC_ACM_DATA_PACKET_SIZE> pkt{};
+    bool rx_armed = false;
+    bool eot      = false;
+};
+std::array<PortState, PORTS> s_port;
 
-usb_cdc_handler *handler() { return static_cast<usb_cdc_handler *>(s_udev.class_data[CDC_COM_INTERFACE]); }
+static_assert(PORTS == CDC2_PORTS);
+
+void poll_port(unsigned k)
+{
+    PortState       &ps = s_port[k];
+    usb_cdc_handler &h  = cdc2_port[k];
+    if (!ps.rx_armed) {
+        h.receive_length = 0;
+        cdc2_receive(&s_udev, k);
+        ps.rx_armed = true;
+    } else if (vol(h.packet_receive)) {
+        const uint32_t n = vol(h.receive_length);
+        if (n < CDC_ACM_DATA_PACKET_SIZE)
+            ps.eot = true;
+        // Кольцо полно — пакет ждёт (ПК подождёт с подтверждением): не терять байты.
+        const unsigned used = (ps.rx_head + ps.rx.size() - ps.rx_tail) % ps.rx.size();
+        if (ps.rx.size() - 1 - used >= n) {
+            for (uint32_t i = 0; i < n && i < USB_CDC_RX_LEN; i++) {
+                ps.rx[ps.rx_head] = h.data[i];
+                ps.rx_head        = (ps.rx_head + 1) % ps.rx.size();
+            }
+            h.receive_length = 0;
+            cdc2_receive(&s_udev, k);
+        }
+    }
+    if (vol(h.packet_sent) && ps.tx_head != ps.tx_tail) {
+        unsigned n = 0;
+        while (n < ps.pkt.size() && ps.tx_tail != ps.tx_head) {
+            ps.pkt[n++] = ps.tx[ps.tx_tail];
+            ps.tx_tail  = (ps.tx_tail + 1) % ps.tx.size();
+        }
+        cdc2_send(&s_udev, k, ps.pkt.data(), static_cast<uint16_t>(n));
+    }
+}
 
 } // namespace
 
@@ -40,7 +77,7 @@ void init()
     gpio_init(GPIOA, GPIO_MODE_IN_FLOATING, GPIO_OSPEED_2MHZ, GPIO_PIN_12);
 
     rcu_periph_clock_enable(RCU_USBD);
-    usbd_init(&s_udev, &cdc_desc, &cdc_class);
+    usbd_init(&s_udev, &cdc2_desc, &cdc2_class);
     // Уход в сон по приостановке USB не нужен: мост ведёт шину и без ПК.
     s_udev.pm.suspend_enabled = 0;
     NVIC_SetPriority(USBD_LP_CAN0_RX0_IRQn, board::PRIO_USB);
@@ -53,58 +90,51 @@ bool connected() { return vol(s_udev.cur_status) == USBD_CONFIGURED; }
 void poll()
 {
     if (!connected()) {
-        s_rx_armed = false;
+        for (auto &ps : s_port)
+            ps.rx_armed = false;
         return;
     }
-    usb_cdc_handler *const h = handler();
-    if (h == nullptr)
-        return;
-    if (!s_rx_armed) {
-        h->receive_length = 0;
-        cdc_acm_data_receive(&s_udev);
-        s_rx_armed = true;
-    } else if (vol(h->packet_receive)) {
-        // Флажок ставит и запрос SET_LINE_CODING (без данных): длина тогда нулевая.
-        const uint32_t n = vol(h->receive_length);
-        for (uint32_t k = 0; k < n && k < USB_CDC_RX_LEN; k++) {
-            const unsigned next = (s_rx_head + 1) % s_rx.size();
-            if (next == s_rx_tail)
-                break;
-            s_rx[s_rx_head] = h->data[k];
-            s_rx_head       = next;
-        }
-        h->receive_length = 0;
-        cdc_acm_data_receive(&s_udev);
-    }
-    if (vol(h->packet_sent) && s_tx_head != s_tx_tail) {
-        unsigned n = 0;
-        while (n < s_pkt.size() && s_tx_tail != s_tx_head) {
-            s_pkt[n++] = s_tx[s_tx_tail];
-            s_tx_tail  = (s_tx_tail + 1) % s_tx.size();
-        }
-        h->packet_sent = 0;
-        usbd_ep_send(&s_udev, CDC_IN_EP, s_pkt.data(), static_cast<uint16_t>(n));
-    }
+    for (unsigned k = 0; k < PORTS; k++)
+        poll_port(k);
 }
 
-int getc()
+bool is_open(Port p) { return connected() && vol(cdc2_dtr[p]) != 0; }
+
+uint32_t line_baud(Port p) { return connected() ? vol(cdc2_port[p].line_coding.dwDTERate) : 0; }
+
+uint8_t line_parity(Port p) { return connected() ? vol(cdc2_port[p].line_coding.bParityType) : 0; }
+
+bool take_eot(Port p)
 {
-    if (s_rx_tail == s_rx_head)
+    const bool e = s_port[p].eot;
+    s_port[p].eot = false;
+    return e;
+}
+
+int getc(Port p)
+{
+    PortState &ps = s_port[p];
+    if (ps.rx_tail == ps.rx_head)
         return -1;
-    const int c = s_rx[s_rx_tail];
-    s_rx_tail   = (s_rx_tail + 1) % s_rx.size();
+    const int c = ps.rx[ps.rx_tail];
+    ps.rx_tail  = (ps.rx_tail + 1) % ps.rx.size();
     return c;
 }
 
-size_t tx_free() { return (s_tx_tail + s_tx.size() - s_tx_head - 1) % s_tx.size(); }
-
-void write(std::string_view s)
+size_t tx_free(Port p)
 {
-    if (s.size() > tx_free())
+    const PortState &ps = s_port[p];
+    return (ps.tx_tail + ps.tx.size() - ps.tx_head - 1) % ps.tx.size();
+}
+
+void write(std::string_view s, Port p)
+{
+    PortState &ps = s_port[p];
+    if (s.size() > tx_free(p))
         return; // строку целиком или никак: обрывки строк хуже потерянной строки
     for (char c : s) {
-        s_tx[s_tx_head] = static_cast<uint8_t>(c);
-        s_tx_head       = (s_tx_head + 1) % s_tx.size();
+        ps.tx[ps.tx_head] = static_cast<uint8_t>(c);
+        ps.tx_head        = (ps.tx_head + 1) % ps.tx.size();
     }
 }
 

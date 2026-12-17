@@ -19,6 +19,8 @@
     xrmaster.py sig at 200 10             # импульс через 200 мкс от начала цикла, каждый 10-й цикл
     xrmaster.py sig hold 5                # линия в «0» 5 мс — авария для всех
     xrmaster.py tp 1                      # защёлка узла 1: номер, положение, время от начала кадра
+    xrmaster.py ports                     # какой /dev/ttyACM* — команды, какой — RS485
+    servoctl.py -p bridge -b 2000000 -a 2 status   # второй порт моста — адаптер RS485, пока цикл стоит
     xrmaster.py raw "pos" "stat"
 
 Положения — в оборотах вала привода (Steps/rev в сборке «шина» не действует), в кадрах —
@@ -41,11 +43,26 @@ STATUS_BITS = ["OP", "FAULT", "IN_POS", "MBX", "MBX_ERR", "ALIGN", "EN", "TP"]
 UNITS = 1 << 20  # единиц положения в обороте (doc/xrbus.md)
 
 
-def find_port() -> str:
+def bridge_ports() -> dict[str, str]:
+    """Порты моста: «cmd» — команды (интерфейс «XRbus master»), «rs485» — прозрачный RS485."""
+    out = {}
     for p in serial.tools.list_ports.comports():
-        if p.vid == VID and p.pid == PID:
-            return p.device
-    sys.exit("мост не найден (USB %04x:%04x); укажите -p" % (VID, PID))
+        if p.vid != VID or p.pid != PID:
+            continue
+        name = (p.interface or "").lower()
+        loc = p.location or ""
+        if "rs485" in name or loc.endswith(".2"):
+            out["rs485"] = p.device
+        elif "master" in name or loc.endswith(".0") or not loc:
+            out["cmd"] = p.device
+    return out
+
+
+def find_port() -> str:
+    port = bridge_ports().get("cmd")
+    if port is None:
+        sys.exit("мост не найден (USB %04x:%04x); укажите -p" % (VID, PID))
+    return port
 
 
 class Master:
@@ -180,10 +197,17 @@ def main() -> None:
     q.add_argument("words", nargs="*")
     t = sub.add_parser("tp", help="защёлка узла по общей линии: номер, положение (об), время от начала кадра")
     t.add_argument("node", type=int)
+    sub.add_parser("ports", help="порты моста: команды и прозрачный RS485")
     x = sub.add_parser("raw", help="строки команд как есть")
     x.add_argument("lines", nargs="+")
     args = ap.parse_args()
 
+    if args.op == "ports":
+        ps = bridge_ports()
+        print("команды : %s" % ps.get("cmd", "нет"))
+        print("RS485   : %s  (servoctl.py -p bridge … или -p %s; работает, пока цикл стоит)"
+              % (ps.get("rs485", "нет"), ps.get("rs485", "?")))
+        return
     mst = Master(args.port or find_port())
     op = args.op
     if op == "info":

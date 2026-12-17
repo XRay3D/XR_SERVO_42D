@@ -2,6 +2,7 @@
 #include "board.hpp"
 #include "bus.hpp"
 #include "cdc.hpp"
+#include "pass.hpp"
 #include "shell.hpp"
 #include "sigline.hpp"
 
@@ -14,6 +15,7 @@ int main()
     for (;;) {
         cdc::poll();
         shell::poll();
+        pass::poll(); // второй порт USB — адаптер RS485, пока цикл стоит
         sig::poll();
         // Светодиод: мигает раз в секунду — цикл стоит, 4 раза — цикл идёт, горит — узлы включены.
         const uint32_t ms = board::millis();

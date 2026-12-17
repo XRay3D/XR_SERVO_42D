@@ -111,4 +111,16 @@ struct Dump {
 void dump_arm(bool miss_only = false);
 bool dump_take(Dump &d);
 
+// Сырой обмен для прозрачного режима моста (pass.hpp), только при остановленном цикле: приём —
+// в кольцо (кроме перепадов «brk» и эха своей передачи), передача — DMA с DE на время кадра.
+// parity: 0 — нет, 1 — нечёт, 2 — чёт (как bParityType в CDC). false — цикл идёт или скорость
+// вне пределов.
+bool raw_begin(uint32_t baud, uint8_t parity);
+void raw_end(); // назад к настройке цикла
+bool raw_active();
+bool raw_send(const uint8_t *p, unsigned n); // false — прошлая передача ещё идёт
+bool raw_busy();
+int  raw_getc(); // -1 — нет
+uint32_t raw_dropped(); // байты, не влезшие в кольцо
+
 } // namespace bus

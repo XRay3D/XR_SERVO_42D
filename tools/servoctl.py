@@ -49,6 +49,13 @@ class ModbusError(Exception):
 class Bus:
     def __init__(self, port: str, baud: int, addr: int, parity: str):
         self.addr = addr
+        if port == "bridge":  # прозрачный порт RS485 моста XRbus (master/src/pass.hpp)
+            import serial.tools.list_ports
+            ps = [p for p in serial.tools.list_ports.comports() if p.vid == 0x28E9 and p.pid == 0x018A and
+                  ("rs485" in (p.interface or "").lower() or (p.location or "").endswith(".2"))]
+            if not ps:
+                sys.exit("порт RS485 моста не найден (xrmaster.py ports)")
+            port = ps[0].device
         self.ser = serial.Serial(port, baud, parity=parity, timeout=0.3)
 
     def _xfer(self, pdu: bytes, resp_len: int) -> bytes:
@@ -152,7 +159,9 @@ def cmd_get(bus: Bus, args) -> None:
 
 def cmd_set(bus: Bus, args) -> None:
     p = find_param(args.name)
-    if p["opts"] and not args.value.lstrip("-").replace(".", "").isdigit():
+    if p["opts"] and args.value.lower() in [o.lower() for o in p["opts"]]:
+        raw = [o.lower() for o in p["opts"]].index(args.value.lower())  # «MB baud 2000000» — вариант, не номер
+    elif p["opts"] and not args.value.lstrip("-").replace(".", "").isdigit():
         low = [o.lower() for o in p["opts"]]
         if args.value.lower() not in low:
             sys.exit("варианты: " + ", ".join(p["opts"]))
@@ -320,7 +329,7 @@ def cmd_flash(bus: Bus, args) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Клиент Modbus RTU для прошивки XR_SERVO_42D")
-    ap.add_argument("-p", "--port", required=True, help="последовательный порт адаптера RS485")
+    ap.add_argument("-p", "--port", required=True, help="последовательный порт адаптера RS485; bridge — порт RS485 моста XRbus")
     ap.add_argument("-b", "--baud", type=int, default=115200)
     ap.add_argument("-a", "--addr", type=int, default=1, help="адрес устройства")
     ap.add_argument("--parity", choices="NEO", default="N")

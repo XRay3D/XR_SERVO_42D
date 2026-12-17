@@ -26,7 +26,6 @@ set(GD_SRC
     ${GD}/usbd/src/usbd_pwr.c
     ${GD}/usbd/src/usbd_lld_core.c
     ${GD}/usbd/src/usbd_lld_int.c
-    ${GD}/usbd/src/cdc_acm_core.c
 )
 set_source_files_properties(${GD_SRC} PROPERTIES COMPILE_OPTIONS "-w")
 
@@ -34,8 +33,10 @@ add_executable(xr_master.elf
     src/startup.cpp
     src/board.cpp
     src/cdc.cpp
+    src/usb_cdc2.c
     src/bus.cpp
     src/motion.cpp
+    src/pass.cpp
     src/shell.cpp
     src/sigline.cpp
     src/main.cpp
