@@ -29,6 +29,10 @@ inline constexpr int32_t  ALIGN_TOL   = UNITS_PER_REV / 800; // включени
 // короткий импульс — событие (щуп, концевик): каждый привод защёлкивает положение по спаду;
 // «0» дольше LINE_ALARM — авария для всех (её держит привод со своей аварией или мост).
 inline constexpr uint32_t LINE_ALARM = TICK_HZ / 1000; // 1 мс
+// Спад ближе FALL_DEAD к принятому — не событие: подъём отпущенной линии медленный (подтяжки
+// 10 кОм на ёмкость провода), и передача по RS485 в том же кабеле наводит на нём второй спад
+// (на плате — через ≈ 15 мкс после спада импульса моста, только в окнах ответов узлов).
+inline constexpr uint32_t FALL_DEAD = TICK_HZ / 25'000; // 40 мкс
 inline constexpr unsigned LOST_CYCLES = 3;       // столько циклов без кадра — авария
 inline constexpr uint32_t PERIOD_MIN  = TICK_HZ / 10'000; // 100 мкс
 inline constexpr uint32_t PERIOD_MAX  = TICK_HZ / 100;    // 10 мс
@@ -176,6 +180,7 @@ private:
     // Линия J3.3: спад (пишет прерывание), отслеживание и защёлка (быстрый контур), подтверждение (фон).
     Shared<uint32_t> fall_seq_;
     uint32_t fall_t_ = 0;
+    bool     fall_any_ = false;
     uint16_t fall_rel_ = 0;
     uint32_t fall_seen_ = 0;
     bool     trk_ok_ = false;    // есть прошлый отсчёт

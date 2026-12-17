@@ -21,6 +21,9 @@ constexpr const char *HELP =
     "  move <node> <rev> <v> <a>    relative move: revolutions, rev/s, rev/s^2\r\n"
     "  jog <node> <v> <a>           constant speed (v = 0: stop)\r\n"
     "  halt [node]                  decelerate (all nodes without argument)\r\n"
+    "  circle <x> <y> <r> <v> <a> [turns]        contour on nodes x, y around the current point:\r\n"
+    "  poly <x> <y> <r> <sides> <v> <a> [turns]  in to radius r, turns (<0: clockwise), back to centre;\r\n"
+    "                               v rev/s and a rev/s^2 along the path, stop at corners\r\n"
     "  rd|ri <node> <addr>          mailbox: read holding / input register\r\n"
     "  wr <node> <addr> <val>       mailbox: write holding register\r\n"
     "  stat                         statistics since last stat\r\n"
@@ -149,9 +152,47 @@ void cmd_pos()
     }
 }
 
+// Контур «circle» и «poly» вокруг текущей точки узлов: заход по радиусу на угол 0, обход,
+// возврат в центр. sides = 0 — окружность.
+void cmd_contour(long nx, long ny, double r, long sides, double v, double a, double turns)
+{
+    const unsigned n = bus::n();
+    if (nx < 1 || ny < 1 || nx > static_cast<long>(n) || ny > static_cast<long>(n) || nx == ny || r <= 0 ||
+        v <= 0 || a <= 0 || turns == 0 || (sides != 0 && (sides < 3 || sides > 64)))
+        return err("range");
+    const unsigned ix = static_cast<unsigned>(nx - 1), iy = static_cast<unsigned>(ny - 1);
+    if (!(bus::ena() & (1u << ix)) || !(bus::ena() & (1u << iy)))
+        return err("disabled");
+    motion::Axis *ax = bus::axis(static_cast<unsigned>(nx)), *ay = bus::axis(static_cast<unsigned>(ny));
+    bus::Lock     l;
+    motion::Path &p = bus::path();
+    if (p.active() || ax->busy() || ay->busy())
+        return err("busy");
+    const double cx = ax->pos(), cy = ay->pos();
+    constexpr double TWO_PI = 6.283185307179586;
+    p.begin(ix, iy, cx, cy, v, a);
+    bool fit = p.line_to(cx + r, cy);
+    if (sides == 0) {
+        fit = fit && p.arc(cx, cy, TWO_PI * turns);
+    } else {
+        const long   edges = std::lround(std::fabs(turns) * static_cast<double>(sides));
+        const double step  = (turns < 0 ? -TWO_PI : TWO_PI) / static_cast<double>(sides);
+        for (long k = 1; fit && k <= edges; k++)
+            fit = p.line_to(cx + r * std::cos(step * static_cast<double>(k)),
+                            cy + r * std::sin(step * static_cast<double>(k)));
+    }
+    fit = fit && p.line_to(cx, cy);
+    if (!fit) {
+        p.cancel();
+        return err("long");
+    }
+    p.start();
+    ok();
+}
+
 void exec(char *line)
 {
-    std::array<char *, 6> arg{};
+    std::array<char *, 8> arg{};
     unsigned argc = 0;
     // Слова через пробелы (strtok из newlib берёт память из кучи).
     for (char *p = line; *p != '\0' && argc < arg.size();) {
@@ -220,8 +261,24 @@ void exec(char *line)
             ax->jog(d1, d2);
         }
         ok();
+    } else if (!std::strcmp(c, "circle") && num(arg[1], a1) && num(arg[2], a2) && real(arg[3], d1) &&
+               real(arg[4], d2) && real(arg[5], d3)) {
+        double t = 1.0;
+        if (argc > 6 && !real(arg[6], t))
+            return err("args");
+        cmd_contour(a1, a2, d1, 0, d2, d3, t);
+    } else if (!std::strcmp(c, "poly") && num(arg[1], a1) && num(arg[2], a2) && real(arg[3], d1) &&
+               num(arg[4], a3) && real(arg[5], d2) && real(arg[6], d3)) {
+        double t = 1.0;
+        if (argc > 7 && !real(arg[7], t))
+            return err("args");
+        if (a3 < 3)
+            return err("range");
+        cmd_contour(a1, a2, d1, a3, d2, d3, t);
     } else if (!std::strcmp(c, "halt")) {
         bus::Lock l;
+        if (argc < 2)
+            bus::path().halt();
         for (unsigned k = 1; k <= bus::n(); k++)
             if (argc < 2 || (num(arg[1], a1) && a1 == static_cast<long>(k)))
                 bus::axis(k)->halt();
@@ -357,6 +414,13 @@ void poll()
     poll_mbx();
     poll_dump();
     poll_monitor();
+    {
+        static bool path_was = false;
+        const bool  now      = bus::path().active();
+        if (path_was && !now)
+            cdc::write("PATH end\r\n");
+        path_was = now;
+    }
     if (const uint8_t e = bus::take_line_alarm(); e != 0)
         cdc::printf("LINE ALARM %s: all nodes off\r\n", e == 2 ? "hold" : "node");
     if (const uint8_t d = bus::take_dropped(); d != 0)

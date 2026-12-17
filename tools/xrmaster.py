@@ -79,7 +79,7 @@ class Master:
                 return ln.decode(errors="replace").rstrip("\r")
             if time.monotonic() > end:
                 return None
-            self.buf += self.ser.read(256)
+            self.buf += self.ser.read(self.ser.in_waiting or 1)
 
     def send(self, cmd: str) -> None:
         self.ser.write((cmd + "\n").encode())

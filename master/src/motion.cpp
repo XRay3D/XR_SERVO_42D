@@ -78,4 +78,87 @@ double Axis::step(double dt)
     return pos_;
 }
 
+void Path::begin(unsigned ix, unsigned iy, double x, double y, double v, double a)
+{
+    active_ = stopping_ = false;
+    n_  = 0;
+    ix_ = ix;
+    iy_ = iy;
+    v_  = v;
+    a_  = a;
+    ex_ = x_ = x;
+    ey_ = y_ = y;
+    vx_ = vy_ = 0.0;
+}
+
+bool Path::line_to(double x, double y)
+{
+    const double dx = x - ex_, dy = y - ey_, len = std::hypot(dx, dy);
+    if (len <= 0.0)
+        return true;
+    if (n_ >= MAX_SEG)
+        return false;
+    seg_[n_++] = { false, ex_, ey_, dx / len, dy / len, 0.0, 0.0, 0.0, len };
+    ex_ = x;
+    ey_ = y;
+    return true;
+}
+
+bool Path::arc(double cx, double cy, double ang)
+{
+    const double r = std::hypot(ex_ - cx, ey_ - cy);
+    if (r <= 0.0 || ang == 0.0)
+        return true;
+    if (n_ >= MAX_SEG)
+        return false;
+    const double th0 = std::atan2(ey_ - cy, ex_ - cx);
+    seg_[n_++] = { true, ex_, ey_, cx, cy, r, th0, ang < 0.0 ? -1.0 : 1.0, r * std::fabs(ang) };
+    ex_ = cx + r * std::cos(th0 + ang);
+    ey_ = cy + r * std::sin(th0 + ang);
+    return true;
+}
+
+void Path::next()
+{
+    if (!active_ || k_ >= n_) {
+        active_ = false;
+        return;
+    }
+    s_.reset(0.0);
+    s_.move(seg_[k_].len, v_, a_);
+}
+
+void Path::eval(const Seg &g, double s, double sv)
+{
+    if (!g.arc) {
+        x_  = g.x0 + g.ux * s;
+        y_  = g.y0 + g.uy * s;
+        vx_ = g.ux * sv;
+        vy_ = g.uy * sv;
+        return;
+    }
+    const double th = g.th0 + g.dir * s / g.r;
+    const double c = std::cos(th), sn = std::sin(th), w = g.dir * sv;
+    x_  = g.ux + g.r * c;
+    y_  = g.uy + g.r * sn;
+    vx_ = -sn * w;
+    vy_ = c * w;
+}
+
+bool Path::step(double dt)
+{
+    if (!active_)
+        return false;
+    const double s = s_.step(dt);
+    eval(seg_[k_], s, s_.vel());
+    if (!s_.busy()) {
+        vx_ = vy_ = 0.0;
+        if (stopping_ || ++k_ >= n_)
+            active_ = stopping_ = false;
+        else
+            next();
+    }
+    return true;
+}
+
 } // namespace motion

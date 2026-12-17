@@ -69,6 +69,7 @@ inline constexpr uint32_t LINE_ALARM_CYC = board::CPU_HZ / 1000; // 1 мс
 std::array<uint32_t, MAX_N> s_ena_ms{};  // время включения или последнего OP
 std::array<Node, MAX_N> s_node{};
 std::array<motion::Axis, MAX_N> s_axis{};
+motion::Path s_path;
 // Задания последних кадров по номеру кадра (для ошибки слежения).
 std::array<std::array<int32_t, MAX_N>, 4> s_hist{};
 std::array<uint32_t, 4> s_hist_num{};
@@ -235,6 +236,7 @@ void build()
             s_ena        = 0;
             for (auto &ax : s_axis)
                 ax.halt();
+            s_path.cancel();
         }
     } else {
         s_line_low = s_line_alarm = false;
@@ -246,6 +248,15 @@ void build()
         if (rise & (1u << i))
             s_ena_ms[i] = now_ms;
     s_ena_on = s_ena;
+    if (s_path.active()) {
+        const unsigned ix = s_path.ix(), iy = s_path.iy();
+        if (ix >= n || iy >= n || !(s_ena_on & (1u << ix)) || !(s_ena_on & (1u << iy))) {
+            s_path.cancel();
+        } else if (s_path.step(dt)) {
+            s_axis[ix].follow(s_path.x(), s_path.vx());
+            s_axis[iy].follow(s_path.y(), s_path.vy());
+        }
+    }
     for (unsigned i = 0; i < n; i++) {
         if (!(s_ena_on & (1u << i)))
             continue;
@@ -604,6 +615,7 @@ uint8_t ena()
 }
 
 motion::Axis *axis(unsigned node) { return node >= 1 && node <= MAX_N ? &s_axis[node - 1] : nullptr; }
+motion::Path &path() { return s_path; }
 
 bool mbx_request(uint8_t node, uint8_t op, uint16_t addr, uint16_t val)
 {

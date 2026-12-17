@@ -182,6 +182,9 @@ void Slave::line_fall(uint32_t t)
     // Время от начала последнего кадра на линии (засечка старт-бита, кадр ещё может идти), 0,1 мкс
     // (по часам узла; их подстройка держит их у кварца мастера).
     constexpr uint32_t TPU = TICK_HZ / 1'000'000, LIM = 0xFFFFu * TPU / 10u;
+    if (fall_any_ && t - fall_t_ < FALL_DEAD)
+        return; // помеха на подъёме после импульса
+    fall_any_ = true;
     const uint32_t     d   = std::min(t - edge_t_, LIM);
     fall_t_   = t;
     fall_rel_ = static_cast<uint16_t>((d * 10u + TPU / 2) / TPU);
