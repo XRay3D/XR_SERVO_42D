@@ -49,9 +49,14 @@ void early_init()
     pin_mode(GPIOD, PD_RS485_DE, Pin::output);
 
     // Выход аварии: высокий уровень, как и во время сброса (внешний транзистор открыт) —
-    // пока прошивка не запустилась, привод «не готов».
+    // пока прошивка не запустилась, привод «не готов». В сборке «шина» PA12 — общая линия J3.3
+    // всех приводов и моста: открытый сток, отпущена (её держит в «1» подтяжка R14).
     pin_set(GPIOA, PA_ALARM);
+#ifdef XR_BUS
+    pin_mode(GPIOA, PA_ALARM, Pin::output, AF_NONE, Pull::none, true);
+#else
     pin_mode(GPIOA, PA_ALARM, Pin::output);
+#endif
 
     // Энкодер не выбран, экран в сбросе, светодиод погашен.
     pin_set(GPIOB, PB_ENC_CS);
@@ -121,6 +126,7 @@ unsigned keys()
 bool en_pin() { return pin_read(GPIOB, PB_EN); }
 void led(bool on) { pin_write(GPIOD, PD_LED, on); }
 void alarm_pin(bool high) { pin_write(GPIOA, PA_ALARM, high); }
+bool line_low() { return !pin_read(GPIOA, PA_ALARM); }
 void oled_reset(bool asserted) { pin_write(GPIOA, PA_OLED_RST, !asserted); }
 bool service_mode() { return s_service; }
 

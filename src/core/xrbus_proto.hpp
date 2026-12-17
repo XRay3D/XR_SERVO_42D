@@ -11,12 +11,19 @@ namespace xrbus {
 
 inline constexpr uint32_t BAUD       = 2'000'000;
 inline constexpr uint32_t BYTE_NS    = 5'000; // 10 бит при 2 Мбит/с
-inline constexpr uint8_t  SYNC       = 0xA6; // формат «положение + скорость» (0xA5 — прежний, без скорости)
+// Формат «положение + скорость» в оборотах вала (0xA6 — то же в 1/256 шага Steps/rev,
+// 0xA5 — без скорости): узел и мост разных форматов друг друга не узнают.
+inline constexpr uint8_t  SYNC       = 0xA7;
 inline constexpr unsigned MAX_AXES   = 8;
 inline constexpr unsigned HDR_LEN    = 8;  // SYNC, HDR, ENA, MBX, MBX_ADDR, MBX_VAL
 inline constexpr unsigned AXIS_LEN   = 6;  // на ось: TARGET int32 + VEL int16
-// VEL — наклон задания на конце цикла: 1/VEL_SCALE шага за цикл.
-inline constexpr int32_t  VEL_SCALE  = 16;
+// Положение в шине — обороты вала в формате 12.20: TARGET, POS — 1/2²⁰ оборота в int32 (по
+// модулю 2³², через 2048 оборотов значение заворачивается — важна разность соседних). Это не
+// грубее прежнего задания в долях шага (1/256 шага при 3200 шагах — 1/819 200 оборота) и в 64 раза
+// тоньше энкодера. VEL — наклон задания на конце цикла, VEL_SCALE единиц положения за цикл:
+// int16 — до ½ оборота за цикл.
+inline constexpr int32_t  UNITS_PER_REV = 1 << 20;
+inline constexpr int32_t  VEL_SCALE     = 16;
 inline constexpr unsigned REPLY_LEN  = 9;  // STATUS, POS, MBX_VAL, CRC
 // Тишина между концом кадра мастера и первым ответом: узел за это время проверяет CRC кадра
 // (≈ 6 мкс на 64 МГц для 8 осей) и ставит окно ответа.
@@ -49,8 +56,8 @@ struct Cycle {
     uint8_t                       seq = 0; // номер кадра, 4 бита
     uint8_t                       ena = 0; // бит k — включить узел k + 1
     Mailbox                       mbx;
-    std::array<int32_t, MAX_AXES> target{}; // положение на конце цикла, 1/256 шага
-    std::array<int16_t, MAX_AXES> vel{};    // наклон на конце цикла, 1/VEL_SCALE шага за цикл
+    std::array<int32_t, MAX_AXES> target{}; // положение на конце цикла, 1/2²⁰ оборота
+    std::array<int16_t, MAX_AXES> vel{};    // наклон на конце цикла, VEL_SCALE/2²⁰ оборота за цикл
 };
 
 // Биты STATUS ответа.
@@ -62,12 +69,12 @@ inline constexpr uint8_t MBX     = 1u << 3;
 inline constexpr uint8_t MBX_ERR = 1u << 4;
 inline constexpr uint8_t ALIGN   = 1u << 5;
 inline constexpr uint8_t EN      = 1u << 6;
-inline constexpr uint8_t CAL     = 1u << 7;
+inline constexpr uint8_t TP      = 1u << 7; // новая защёлка положения по линии J3.3 (снимает чтение tp_count)
 } // namespace st
 
 struct Reply {
     uint8_t  status  = 0;
-    int32_t  pos     = 0; // 1/256 шага
+    int32_t  pos     = 0; // 1/2²⁰ оборота
     uint16_t mbx_val = 0;
 };
 

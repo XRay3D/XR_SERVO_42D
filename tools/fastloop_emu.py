@@ -39,7 +39,7 @@ from collections import defaultdict
 
 from capstone import CS_ARCH_ARM, CS_MODE_MCLASS, CS_MODE_THUMB, Cs
 from elftools.elf.elffile import ELFFile
-from unicorn import (UC_ARCH_ARM, UC_HOOK_BLOCK, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MODE_MCLASS,
+from unicorn import (UC_ARCH_ARM, UC_HOOK_BLOCK, UC_HOOK_MEM_READ, UC_HOOK_MEM_UNMAPPED, UC_MODE_MCLASS,
                      UC_MODE_THUMB, Uc, UcError)
 from unicorn.arm_const import (UC_ARM_REG_C1_C0_2, UC_ARM_REG_FPEXC, UC_ARM_REG_LR, UC_ARM_REG_PC,
                                UC_ARM_REG_SP, UC_CPU_ARM_CORTEX_M4)
@@ -48,6 +48,7 @@ FLASH, FLASH_SIZE = 0x08000000, 0x20000
 DATA_PAGES = 0x0801E000
 STOP = 0x00100000  # сюда «возвращаются» обработчики прерываний
 
+PERIPH, PERIPH_SIZE = 0x40000000, 0x100000
 TIM2, TIM3, TIM5 = 0x40000000, 0x40000400, 0x40000C00
 GPIOA, GPIOB = 0x40010800, 0x40010C00
 SPI1 = 0x40013000
@@ -151,7 +152,10 @@ class Emu:
         uc.mem_map(FLASH, FLASH_SIZE)
         uc.mem_map(0x1FFF0000, 0x10000)
         uc.mem_map(0x20000000, 0x8000)
-        uc.mem_map(0x40000000, 0x100000)
+        # Периферия — через mmio_map, не памятью с перехватами: в unicorn 2.1.4 перехват записи
+        # внутри IT-блока сбивает следующий условный переход (`bne.w` приходил на 2 байта дальше).
+        self.periph = bytearray(PERIPH_SIZE)
+        uc.mmio_map(PERIPH, PERIPH_SIZE, self.mmio_read, None, self.mmio_write, None)
         uc.mem_map(0xE0000000, 0x100000)
         uc.mem_write(FLASH, b'\xff' * FLASH_SIZE)
         uc.mem_write(STOP, b'\xfe\xe7' * 8)  # b .
@@ -227,9 +231,8 @@ class Emu:
         self.by_addr = defaultdict(float)
         self.profile = False
 
-        uc.hook_add(UC_HOOK_MEM_READ, self.on_read, begin=0x40000000, end=0x400FFFFF)
         uc.hook_add(UC_HOOK_MEM_READ, self.on_systick, begin=SYSTICK_VAL, end=SYSTICK_VAL + 3)
-        uc.hook_add(UC_HOOK_MEM_WRITE, self.on_write, begin=0x40000000, end=0x400FFFFF)
+        uc.hook_add(UC_HOOK_MEM_UNMAPPED, self.on_unmapped)
         self.code_hook = None
 
         # Сопроцессор: в unicorn регистров SCB нет — включаем напрямую.
@@ -242,11 +245,27 @@ class Emu:
         self.boot(reset)
 
     # ------------------------------------------------------------ память и периферия
+    def rd(self, a, n):
+        if PERIPH <= a < PERIPH + PERIPH_SIZE:
+            return int.from_bytes(self.periph[a - PERIPH:a - PERIPH + n], 'little')
+        return int.from_bytes(self.uc.mem_read(a, n), 'little')
+
     def r32(self, a):
-        return struct.unpack('<I', self.uc.mem_read(a, 4))[0]
+        return self.rd(a, 4)
 
     def w32(self, a, v):
-        self.uc.mem_write(a, struct.pack('<I', v & 0xFFFFFFFF))
+        if PERIPH <= a < PERIPH + PERIPH_SIZE:
+            self.periph[a - PERIPH:a - PERIPH + 4] = struct.pack('<I', v & 0xFFFFFFFF)
+        else:
+            self.uc.mem_write(a, struct.pack('<I', v & 0xFFFFFFFF))
+
+    def mmio_read(self, uc, off, size, user):
+        self.on_read(uc, None, PERIPH + off, size, 0, None)
+        return int.from_bytes(self.periph[off:off + size], 'little')
+
+    def mmio_write(self, uc, off, size, value, user):
+        self.periph[off:off + size] = (value & ((1 << (8 * size)) - 1)).to_bytes(size, 'little')
+        self.on_write(uc, None, PERIPH + off, size, value, None)
 
     def rf(self, a):
         return struct.unpack('<f', self.uc.mem_read(a, 4))[0]
@@ -306,6 +325,11 @@ class Emu:
             self.w32(a, 0xFFFF)  # кнопки не нажаты
         elif a == GPIOB + 0x10:
             self.w32(a, 0xFF7F | (0 if self.en_pin else 0x80))  # EN: активный уровень — низкий
+
+    def on_unmapped(self, uc, access, addr, size, value, user):
+        # Обращение мимо карты памяти: напечатать адрес (pc у unicorn в этот момент — начало блока).
+        print(f'обращение мимо памяти: адрес {addr:#x}, размер {size}', file=sys.stderr)
+        return False
 
     def on_systick(self, uc, access, addr, size, value, user):
         # Системный таймер: счёт вниз, 64 000 тактов на оборот.
@@ -520,7 +544,7 @@ def main():
         e.adc_ib = max(0, min(4095, round(2048 + m.ib / AMP_PER_LSB)))
         e.enc_raw = m.raw()
         res = e.fast_isr(measure)
-        new_duty = tuple(struct.unpack('<H', uc.mem_read(TIM3 + 0x34 + 4 * k, 2))[0] for k in range(4))
+        new_duty = tuple(e.rd(TIM3 + 0x34 + 4 * k, 2) for k in range(4))
         duty = new_duty  # записанное в начале обработчика действует до следующей вершины
         if hasattr(m, 'r'):
             m.step(duty, ar, 24.0, 1.0 / f_ctl)

@@ -13,11 +13,16 @@
     xrmaster.py ri 1 bus_clk              # входной регистр
     xrmaster.py cmd 1 save
     xrmaster.py ena 1                     # включить узел 1
-    xrmaster.py move 1 3200 32000 200000 --wait
+    xrmaster.py move 1 1 10 60 --wait          # 1 оборот, 10 об/с, 60 об/с²
     xrmaster.py mon 1 -t 3 -o run.csv     # отсчёты каждый цикл, 3 с
+    xrmaster.py sig pulse                 # импульс 15 мкс на общей линии J3.3
+    xrmaster.py sig at 200 10             # импульс через 200 мкс от начала цикла, каждый 10-й цикл
+    xrmaster.py sig hold 5                # линия в «0» 5 мс — авария для всех
+    xrmaster.py tp 1                      # защёлка узла 1: номер, положение, время от начала кадра
     xrmaster.py raw "pos" "stat"
 
-Положения — в шагах (Steps/rev привода), в кадрах — 1/256 шага.
+Положения — в оборотах вала привода (Steps/rev в сборке «шина» не действует), в кадрах —
+1/2²⁰ оборота. Для станка: мм = обороты × шаг винта (мм/об).
 """
 import argparse
 import json
@@ -32,7 +37,8 @@ MAP = json.loads((pathlib.Path(__file__).parent / "regmap.json").read_text(encod
 VID, PID = 0x28E9, 0x018A
 MBX_ERRORS = {1: "нет такой функции", 2: "нет такого адреса", 3: "значение вне диапазона",
               4: "ошибка исполнения", 6: "занято"}
-STATUS_BITS = ["OP", "FAULT", "IN_POS", "MBX", "MBX_ERR", "ALIGN", "EN", "CAL"]
+STATUS_BITS = ["OP", "FAULT", "IN_POS", "MBX", "MBX_ERR", "ALIGN", "EN", "TP"]
+UNITS = 1 << 20  # единиц положения в обороте (doc/xrbus.md)
 
 
 def find_port() -> str:
@@ -155,13 +161,13 @@ def main() -> None:
     k = sub.add_parser("cmd", help="команда узлу: " + ", ".join(MAP["commands"]))
     k.add_argument("node", type=int)
     k.add_argument("name", choices=list(MAP["commands"]))
-    m = sub.add_parser("move", help="ход: шаги, скорость шаг/с, ускорение шаг/с²")
+    m = sub.add_parser("move", help="ход: обороты, скорость об/с, ускорение об/с²")
     m.add_argument("node", type=int)
-    m.add_argument("steps", type=float)
+    m.add_argument("revs", type=float)
     m.add_argument("vel", type=float)
     m.add_argument("acc", type=float)
     m.add_argument("--wait", action="store_true", help="ждать конца хода")
-    j = sub.add_parser("jog", help="постоянная скорость (0 — стоп)")
+    j = sub.add_parser("jog", help="постоянная скорость об/с (0 — стоп), ускорение об/с²")
     j.add_argument("node", type=int)
     j.add_argument("vel", type=float)
     j.add_argument("acc", type=float)
@@ -169,6 +175,11 @@ def main() -> None:
     o.add_argument("div", type=int, help="каждые div циклов")
     o.add_argument("-t", "--time", type=float, default=2.0)
     o.add_argument("-o", "--out", default="-")
+    q = sub.add_parser("sig", help="общая линия J3.3: pulse | at <мкс> [N] | hold <мс> | off | probe 0|1; "
+                                   "без слов — уровень и счётчики")
+    q.add_argument("words", nargs="*")
+    t = sub.add_parser("tp", help="защёлка узла по общей линии: номер, положение (об), время от начала кадра")
+    t.add_argument("node", type=int)
     x = sub.add_parser("raw", help="строки команд как есть")
     x.add_argument("lines", nargs="+")
     args = ap.parse_args()
@@ -225,11 +236,25 @@ def main() -> None:
         if addr is None:
             addr = int(args.name, 0)
         print(mst.mbx("ri %d %d" % (args.node, addr)))
+    elif op == "sig":
+        if args.words:
+            mst.ok("sig " + " ".join(args.words))
+        else:
+            print(mst.cmd("sig", until=("SIG", "ERR"))[-1])
+    elif op == "tp":
+        reg = {i["name"]: i["addr"] for i in MAP["inputs"]}
+        count = mst.mbx("ri %d %d" % (args.node, reg["tp_count"]))  # запоминает защёлку, гасит TP
+        hi = mst.mbx("ri %d %d" % (args.node, reg["tp_pos_hi"]))
+        lo = mst.mbx("ri %d %d" % (args.node, reg["tp_pos_lo"]))
+        tm = mst.mbx("ri %d %d" % (args.node, reg["tp_time"]))
+        pos = (hi << 16 | lo) - ((1 << 32) if hi & 0x8000 else 0)
+        print("TP %d: защёлка %d, положение %.6f об (%d), %.1f мкс от начала кадра"
+              % (args.node, count, pos / UNITS, pos, tm / 10))
     elif op == "cmd":
         mst.mbx("wr %d %d %d" % (args.node, MAP["holding"]["cmd"], MAP["commands"][args.name]))
         print("отправлено")
     elif op == "move":
-        mst.ok("move %d %g %g %g" % (args.node, args.steps, args.vel, args.acc))
+        mst.ok("move %d %g %g %g" % (args.node, args.revs, args.vel, args.acc))
         if args.wait:
             n = int(mst.info()["n"])
             while True:
@@ -237,7 +262,7 @@ def main() -> None:
                 mst.send("pos")
                 lines = [mst.line(1.0) for _ in range(n)]
                 ln = next(x for x in lines if x and x.startswith("N%d " % args.node))
-                if ln.endswith(" v=0"):
+                if ln.endswith(" v=0.00000"):
                     print(ln)
                     break
     elif op == "jog":
@@ -262,7 +287,7 @@ def main() -> None:
             row = ["%.6f" % ((cyc - c0) * period)]
             for k in range(n):
                 tgt, pos, st = int(f[2 + 3 * k]), int(f[3 + 3 * k]), int(f[4 + 3 * k], 16)
-                row += ["%.3f" % (tgt / 256), "%.3f" % (pos / 256), "%.3f" % ((pos - tgt) / 256), status_str(st)]
+                row += ["%.6f" % (tgt / UNITS), "%.6f" % (pos / UNITS), "%.6f" % ((pos - tgt) / UNITS), status_str(st)]
             out.write(",".join(row) + "\n")
             count += 1
         mst.ok("mon 0")

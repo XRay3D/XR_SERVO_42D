@@ -69,6 +69,8 @@ WEAK_HANDLER(USBD_LP_CAN0_RX0_IRQHandler);
 WEAK_HANDLER(USART0_IRQHandler);
 WEAK_HANDLER(TIMER5_IRQHandler);
 WEAK_HANDLER(TIMER6_IRQHandler);
+WEAK_HANDLER(TIMER4_IRQHandler);
+WEAK_HANDLER(EXTI1_IRQHandler);
 
 using Handler = void (*)();
 
@@ -100,6 +102,8 @@ inline constexpr unsigned IRQ_COUNT = 60;
     v[16 + USART0_IRQn]           = USART0_IRQHandler;
     v[16 + TIMER5_IRQn]           = TIMER5_IRQHandler;
     v[16 + TIMER6_IRQn]           = TIMER6_IRQHandler;
+    v[16 + TIMER4_IRQn]           = TIMER4_IRQHandler;
+    v[16 + EXTI1_IRQn]            = EXTI1_IRQHandler;
     return v;
 }();
 

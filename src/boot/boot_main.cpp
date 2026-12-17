@@ -301,8 +301,10 @@ void Default_Handler()
     pin_mode(GPIOB, PB_B_NEG, Pin::output);
     pin_clr(GPIOD, PD_RS485_DE);
     pin_mode(GPIOD, PD_RS485_DE, Pin::output);
+    // Выход аварии отпущен (открытый сток, «1» даёт подтяжка R14): в сборке «шина» это общая
+    // линия J3.3 — двухтактная «1» спорила бы с приводом, который держит её в «0».
     pin_set(GPIOA, PA_ALARM);
-    pin_mode(GPIOA, PA_ALARM, Pin::output);
+    pin_mode(GPIOA, PA_ALARM, Pin::output, AF_NONE, Pull::none, true);
     pin_set(GPIOB, PB_ENC_CS);
     pin_mode(GPIOB, PB_ENC_CS, Pin::output);
     pin_clr(GPIOA, PA_OLED_RST);

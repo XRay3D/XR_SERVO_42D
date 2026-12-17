@@ -96,7 +96,11 @@
     {"addr": 39, "name": "cpu_end", "unit": "0,1 %"},
     {"addr": 40, "name": "cpu_body", "unit": "0,1 %"},
     {"addr": 41, "name": "bus_clk", "unit": "0,001 %"},
-    {"addr": 42, "name": "hsi_trim", "unit": ""}
+    {"addr": 42, "name": "hsi_trim", "unit": ""},
+    {"addr": 43, "name": "tp_count", "unit": ""},
+    {"addr": 44, "name": "tp_pos_hi", "unit": "1/2²⁰ об"},
+    {"addr": 45, "name": "tp_pos_lo", "unit": "1/2²⁰ об"},
+    {"addr": 46, "name": "tp_time", "unit": "0,1 мкс"}
   ],
   "commands": {"save": 1, "defaults": 2, "calibrate": 3, "clear_fault": 4, "reboot": 5, "service": 6, "jog_pos": 7, "jog_neg": 8, "test_move": 9, "stop": 10, "erase_cal": 11, "tune": 12, "bootloader": 13},
   "signals": {"none": 0, "iq": 1, "id": 2, "iq_ref": 3, "id_ref": 4, "pos_err": 5, "vel": 6, "cmd_vel": 7, "w_ref": 8, "vq": 9, "vd": 10, "vbus": 11, "ia": 12, "ib": 13, "enc_raw": 14, "angle": 15, "step": 16, "p_bus": 17},

@@ -37,6 +37,7 @@ add_executable(xr_master.elf
     src/bus.cpp
     src/motion.cpp
     src/shell.cpp
+    src/sigline.cpp
     src/main.cpp
     ${GD_SRC}
 )

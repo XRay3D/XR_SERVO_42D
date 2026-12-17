@@ -61,6 +61,10 @@ enum Input : uint16_t {
     i_cpu_body,    // наибольшая длительность самого расчёта быстрого контура с прошлого чтения, 0,1 % периода
     i_bus_clk,     // XRbus: уход часов узла от кварца мастера в последнем окне, 0,001 % (+ — спешат), int16
     i_hsi_trim,    // тонкая подстройка HSI (AFEC TRIMR1 hsi_trim, 0…31); старший байт — отклик на шаг, 0,01 %, int8
+    i_tp_count,    // XRbus: счётчик защёлок по общей линии J3.3; чтение запоминает защёлку и гасит бит TP
+    i_tp_pos_hi,   // XRbus: положение в момент спада линии, 1/2²⁰ оборота, int32, старшее слово
+    i_tp_pos_lo,   //        младшее слово
+    i_tp_time,     // XRbus: время спада от начала последнего кадра, 0,1 мкс
     i_count
 };
 inline constexpr uint16_t I_SCOPE_DATA = 0x1000; // отсчёты осциллографа, int16
@@ -77,6 +81,7 @@ inline constexpr uint16_t ST_REBOOT     = 1u << 7; // изменён парам�
 inline constexpr uint16_t ST_SERVICE    = 1u << 8; // сервисный режим (SWD включён)
 inline constexpr uint16_t ST_TEST       = 1u << 9; // идёт тестовый ход
 inline constexpr uint16_t ST_BUSY       = 1u << 10; // выполняется команда (сохранение, калибровка…)
+inline constexpr uint16_t ST_BUS        = 1u << 11; // сборка «шина»: положения в 1/4096 оборота, Steps/rev не действует
 
 Err read_holding(uint16_t addr, uint16_t &val);
 Err write_holding(uint16_t addr, uint16_t val);

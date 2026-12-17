@@ -31,7 +31,7 @@ PACK = HOME / "tools/n32l40x/pack/Nationstech.N32L40x_DFP.1.4.0.pack"
 PROBE = os.environ.get("PROBE", "geehy")
 STATES = ["INIT", "OFF", "RUN", "OPEN", "CAL", "FAULT"]
 FAULTS = ["overcurrent", "overvoltage", "undervoltage", "no magnet", "encoder comm", "following error",
-          "overtemperature", "ADC offset", "overrun", "watchdog", "bus lost"]
+          "overtemperature", "ADC offset", "overrun", "watchdog", "bus lost", "line alarm"]
 
 # выражение C++ : формат (f — float, B/H/I — беззнаковые 8/16/32 бита, b/h/i — со знаком)
 DEFAULT = [

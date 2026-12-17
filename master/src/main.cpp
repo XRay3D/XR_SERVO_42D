@@ -3,15 +3,18 @@
 #include "bus.hpp"
 #include "cdc.hpp"
 #include "shell.hpp"
+#include "sigline.hpp"
 
 int main()
 {
     board::init();
     bus::init();
+    sig::init();
     cdc::init();
     for (;;) {
         cdc::poll();
         shell::poll();
+        sig::poll();
         // Светодиод: мигает раз в секунду — цикл стоит, 4 раза — цикл идёт, горит — узлы включены.
         const uint32_t ms = board::millis();
         if (bus::ena() != 0)

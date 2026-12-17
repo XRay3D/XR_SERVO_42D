@@ -229,7 +229,7 @@ constexpr std::array<std::string_view, 6> STATE_NAME = { "INIT", "OFF", "RUN", "
 constexpr std::array<std::string_view, ctl::flt::COUNT> FAULT_NAME = {
     "OVERCURRENT", "OVERVOLTAGE", "UNDERVOLTAGE", "NO MAGNET", "ENC ERROR",
     "FOLLOW ERR",  "OVERTEMP",    "ADC OFFSET",   "CPU OVERRUN", "WATCHDOG",
-    "BUS LOST",
+    "BUS LOST", "LINE ALARM",
 };
 
 constexpr std::array<std::string_view, static_cast<size_t>(cal::Error::count)> CAL_ERROR_NAME = {

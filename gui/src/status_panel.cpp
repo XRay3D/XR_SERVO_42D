@@ -122,7 +122,8 @@ void StatusPanel::update_from(const Telemetry &t)
     }
     flags_->setText(chips.join(u' '));
 
-    const auto spr = dev_->param(P_STEPS_REV).value_or(0);
+    // Положение в регистрах — в шагах Steps/rev, в сборке «шина» — в 1/4096 оборота.
+    const int spr = t.has(regs::ST_BUS) ? 4096 : static_cast<int>(dev_->param(P_STEPS_REV).value_or(0));
     auto revs = [spr](int32_t steps) {
         return spr ? u"%1 (%2 об)"_s.arg(steps).arg(static_cast<double>(steps) / spr, 0, 'f', 3) : QString::number(steps);
     };

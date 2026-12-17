@@ -22,6 +22,7 @@ struct {
 // 32-битные величины читаются двумя регистрами: младшее слово берётся из того же
 // отсчёта, что и старшее.
 ctl::Position s_pos{};
+xrbus::Slave::Latch s_tp{}; // защёлка, запомненная чтением tp_count
 
 constexpr uint16_t u16f(float v) { return static_cast<uint16_t>(sat_round<int16_t>(v)); }
 
@@ -69,6 +70,10 @@ constexpr std::array<InputDesc, i_count> INPUT_TABLE = { {
     { "cpu_body", "0,1 %", "наибольшая длительность самого расчёта быстрого контура с прошлого чтения (без входа в обработчик), доля периода ШИМ" },
     { "bus_clk", "0,001 %", "XRbus: уход часов узла от кварца мастера в последнем окне ~1 с (+ — спешат; до подстройки HSI)" },
     { "hsi_trim", "", "тонкая подстройка HSI (AFEC TRIMR1, 0…31) в младшем байте; в старшем — измеренный отклик часов на шаг, 0,01 %, int8 (0 — ещё не известен)" },
+    { "tp_count", "", "XRbus: счётчик защёлок по спаду общей линии J3.3 (щуп, концевик); чтение запоминает защёлку для tp_pos_*, tp_time и гасит бит TP в ответе" },
+    { "tp_pos_hi", "1/2²⁰ об", "XRbus: положение вала в момент спада линии, int32, старшее слово (как POS в ответе)" },
+    { "tp_pos_lo", "1/2²⁰ об", "XRbus: положение в момент спада, младшее слово" },
+    { "tp_time", "0,1 мкс", "XRbus: время спада от начала последнего кадра мастера" },
 } };
 
 } // namespace
@@ -171,6 +176,7 @@ Err read_input(uint16_t addr, uint16_t &val)
         if (hal::service_mode())  s |= ST_SERVICE;
         if (x.test.mode != ctl::Test::off) s |= ST_TEST;
         if (a.busy)               s |= ST_BUSY;
+        if (xrbus::bus_mode())    s |= ST_BUS;
         val = s;
         break;
     }
@@ -230,6 +236,14 @@ Err read_input(uint16_t addr, uint16_t &val)
         val = static_cast<uint16_t>((hal::hsi_trim(0) & 0xFFu) |
                                     static_cast<uint16_t>(static_cast<uint8_t>(sat_round<int8_t>(xrbus::g_xrbus.hsi_gain() * 1e4f))) << 8);
         break;
+    case i_tp_count:
+        s_tp = xrbus::g_xrbus.latch();
+        xrbus::g_xrbus.latch_ack(s_tp.count);
+        val = s_tp.count;
+        break;
+    case i_tp_pos_hi: val = static_cast<uint16_t>(static_cast<uint32_t>(s_tp.pos) >> 16); break;
+    case i_tp_pos_lo: val = static_cast<uint16_t>(s_tp.pos); break;
+    case i_tp_time:   val = s_tp.time; break;
     case i_cpu_body: {
         const float period = 4.0f * x.cfg().pwm_ar;
         val = sat_round<uint16_t>(1000.0f * static_cast<float>(hal::cpu_body_max()) / period);

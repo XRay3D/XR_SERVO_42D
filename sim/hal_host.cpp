@@ -10,6 +10,7 @@ uint32_t millis;
 unsigned keys;
 bool     en_pin;
 bool     led, alarm;
+bool     line_ext;
 float    temp_c = 30.0f;
 bool     service;
 bool     wdt_reset;
@@ -45,6 +46,7 @@ void reset()
     keys   = 0;
     en_pin = false;
     led = alarm = false;
+    line_ext = false;
     temp_c    = 30.0f;
     service   = false;
     wdt_reset = false;
@@ -111,6 +113,8 @@ unsigned keys() { return host::keys; }
 bool     en_pin() { return host::en_pin; }
 void     led(bool on) { host::led = on; }
 void     alarm_pin(bool high) { host::alarm = high; }
+// Общая линия: держит другой узел (line_ext) или сам привод (выход в «0»).
+bool     line_low() { return host::line_ext || !host::alarm; }
 float    mcu_temp_c() { return host::temp_c; }
 bool     service_mode() { return host::service; }
 void     swd_on() { host::service = true; }

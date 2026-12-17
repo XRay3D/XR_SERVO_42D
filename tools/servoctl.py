@@ -25,9 +25,9 @@ import serial
 MAP = json.loads((pathlib.Path(__file__).parent / "regmap.json").read_text(encoding="utf-8"))
 STATES = ["INIT", "OFF", "RUN", "OPEN", "CAL", "FAULT"]
 FAULTS = ["overcurrent", "overvoltage", "undervoltage", "encoder: no magnet", "encoder: comm", "following error",
-          "overtemperature", "ADC offset", "overrun", "watchdog", "bus lost"]
+          "overtemperature", "ADC offset", "overrun", "watchdog", "bus lost", "line alarm"]
 STATUS_BITS = ["enabled", "drive_on", "fault", "in_pos", "calibrated", "i2t_limit", "dirty", "reboot_needed",
-               "service", "test", "busy"]
+               "service", "test", "busy", "bus"]
 EXCEPTIONS = {1: "нет такой функции", 2: "нет такого адреса", 3: "значение вне диапазона",
               4: "ошибка исполнения", 6: "занято"}
 SIGNED = {"pos_err", "speed", "iq", "id", "iq_ref", "temp", "bus_clk"}
@@ -119,7 +119,8 @@ def cmd_status(bus: Bus, _args) -> None:
                                      ", ".join(n for b, n in enumerate(STATUS_BITS) if v["status"] >> b & 1)))
     if v["faults"]:
         print("аварии    : " + ", ".join(n for b, n in enumerate(FAULTS) if v["faults"] >> b & 1))
-    print("положение : %d шагов (задано %d), ошибка %.2f°" % (pos, cmd, s16(v["pos_err"]) * 0.01))
+    unit = "1/4096 об" if v["status"] >> STATUS_BITS.index("bus") & 1 else "шагов"  # сборка «шина»
+    print("положение : %d %s (задано %d), ошибка %.2f°" % (pos, unit, cmd, s16(v["pos_err"]) * 0.01))
     print("скорость  : %.1f об/мин" % (s16(v["speed"]) * 0.1))
     print("токи      : iq %d мА (задание %d), id %d мА" % (s16(v["iq"]), s16(v["iq_ref"]), s16(v["id"])))
     print("питание   : %.2f В;  кристалл %.1f °C;  контур %.1f %% периода;  I²t %d %%" %

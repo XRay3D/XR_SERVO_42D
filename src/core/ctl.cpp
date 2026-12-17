@@ -135,7 +135,7 @@ void Ctl::build_cfg(Cfg &c) const
     c.err_ticks   = static_cast<uint32_t>(par(P_ERR_TIME) * 1e-3f * c.f_ctl) + 1u;
     c.inpos_win   = par(P_INPOS_WIN) * (0.01f / 360.0f);
 
-    c.steps_rev = g_par[P_STEPS_REV];
+    c.steps_rev = xrbus::bus_mode() ? xrbus::BUS_STEPS_REV : g_par[P_STEPS_REV];
     const auto n = static_cast<unsigned>(par(P_SMOOTH) * 1e-4f * c.f_ctl + 0.5f);
     c.smooth_n1 = static_cast<uint16_t>(std::clamp((n + 1u) / 2u, 1u, CmdFilter::MAX_N));
     c.smooth_n2 = static_cast<uint16_t>(std::clamp(n / 2u, 1u, CmdFilter::MAX_N));
@@ -143,7 +143,7 @@ void Ctl::build_cfg(Cfg &c) const
     c.off_brake = g_par[P_OFF_MODE] != 0;
     c.mode_open = g_par[P_MODE] != 0;
 
-    const float spr = par(P_STEPS_REV);
+    const auto spr = static_cast<float>(c.steps_rev);
     c.test_vel  = par(P_TEST_VEL) * (1.0f / 60.0f) * spr;
     c.test_acc  = par(P_TEST_ACC) * spr;
     c.test_dist = std::max<int32_t>(1, static_cast<int32_t>(par(P_TEST_DIST) * 0.01f * spr + 0.5f));
@@ -429,9 +429,15 @@ void Ctl::fast_command()
     const int32_t bus_d = xrbus::bus_mode() ? xrbus::g_xrbus.advance(bus_now) : 0;
     if (st != State::run && st != State::open)
         return;
-    if (xrbus::bus_mode() && st == State::run && xrbus::g_xrbus.lost(bus_now)) {
-        fault_enter(flt::BUS_LOST);
-        return;
+    if (xrbus::bus_mode() && st == State::run) {
+        if (xrbus::g_xrbus.lost(bus_now)) {
+            fault_enter(flt::BUS_LOST);
+            return;
+        }
+        if (xrbus::g_xrbus.line_alarm()) {
+            fault_enter(flt::LINE);
+            return;
+        }
     }
     const Cfg &c = cfg();
 
@@ -1025,8 +1031,10 @@ PwmDuty Ctl::fast_end(uint16_t enc_raw_, bool parity_ok, bool no_mag)
         const State now = state;
         const auto  bits = static_cast<uint8_t>((now == State::run ? xrbus::st::OP : 0u) |
                                                 (now == State::fault ? xrbus::st::FAULT : 0u) |
-                                                (in_pos ? xrbus::st::IN_POS : 0u) | (calibrated ? xrbus::st::CAL : 0u));
-        xrbus::g_xrbus.snapshot(bits, pos_bus());
+                                                (in_pos ? xrbus::st::IN_POS : 0u));
+        const int32_t p = pos_bus();
+        xrbus::g_xrbus.snapshot(bits, p);
+        xrbus::g_xrbus.line_track(bus_now, p);
     }
 
     if (g_scope.active())

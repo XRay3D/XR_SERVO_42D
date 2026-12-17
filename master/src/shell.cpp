@@ -2,7 +2,9 @@
 #include "board.hpp"
 #include "bus.hpp"
 #include "cdc.hpp"
+#include "sigline.hpp"
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -15,7 +17,7 @@ constexpr const char *HELP =
     "  cfg <n> <period_us> [baud]   axes in frame, cycle, line speed (stopped only)\r\n"
     "  run | stop                   start/stop the cycle (stop disables nodes first)\r\n"
     "  ena <mask>                   enable nodes: bit k = node k+1\r\n"
-    "  move <node> <steps> <v> <a>  relative move, steps/s, steps/s^2\r\n"
+    "  move <node> <rev> <v> <a>    relative move: revolutions, rev/s, rev/s^2\r\n"
     "  jog <node> <v> <a>           constant speed (v = 0: stop)\r\n"
     "  halt [node]                  decelerate (all nodes without argument)\r\n"
     "  rd|ri <node> <addr>          mailbox: read holding / input register\r\n"
@@ -26,6 +28,11 @@ constexpr const char *HELP =
     "  hold 0|1                     drive the line (idle 1) outside reply windows\r\n"
     "  skip <k>                     do not send the next k frames\r\n"
     "  dump [miss]                  raw bytes of the next cycle with a miss or junk (miss: misses only)\r\n"
+    "  sig                          shared line J3.3: level and counters\r\n"
+    "  sig pulse                    15 us pulse now (event: every node latches its position)\r\n"
+    "  sig at <us> [every]          pulse <us> after cycle start, next cycle, then every N cycles\r\n"
+    "  sig hold <ms>                hold the line low (0: until sig off): alarm for all nodes\r\n"
+    "  sig off | sig probe 0|1      release hold and stop repeats | pulse on probe edges (PB1)\r\n"
     "  info | echo 0|1 | help\r\n";
 
 std::array<char, 128> s_line{};
@@ -35,15 +42,15 @@ bool     s_mbx_wait = false;
 uint8_t  s_mbx_node = 0;
 uint16_t s_mbx_addr = 0;
 
-// Число в 1/256 шага → «-12.34».
-const char *steps(int32_t v, char *buf)
+// Число в 1/2²⁰ оборота → «-12.34567» (обороты).
+const char *revs(int32_t v, char *buf)
 {
     const bool     neg  = v < 0;
     const uint32_t a    = neg ? 0u - static_cast<uint32_t>(v) : static_cast<uint32_t>(v);
-    const uint32_t frac = ((a & 0xFFu) * 100u + 128u) >> 8;
-    const uint32_t ip   = (a >> 8) + (frac >= 100 ? 1 : 0);
-    cdc::format(buf, 20, "%s%lu.%02lu", neg ? "-" : "", static_cast<unsigned long>(ip),
-                  static_cast<unsigned long>(frac % 100));
+    const uint32_t frac = static_cast<uint32_t>(((a & 0xFFFFFull) * 100'000u + (1u << 19)) >> 20);
+    const uint32_t ip   = (a >> 20) + (frac >= 100'000 ? 1 : 0);
+    cdc::format(buf, 20, "%s%lu.%05lu", neg ? "-" : "", static_cast<unsigned long>(ip),
+                  static_cast<unsigned long>(frac % 100'000));
     return buf;
 }
 
@@ -100,11 +107,12 @@ void cmd_stat()
 {
     const bus::Stat s = bus::stat(true);
     char a[20], b[20], c[20];
-    cdc::printf("STAT cycles=%lu late=%lu skip=%lu junk=%lu ovr=%lu ferr=%lu brk=%lu work=%luus start=%s..%sus\r\n",
+    cdc::printf("STAT cycles=%lu late=%lu skip=%lu junk=%lu ovr=%lu ferr=%lu brk=%lu line_alarm=%lu work=%luus start=%s..%sus\r\n",
                 static_cast<unsigned long>(s.cycles), static_cast<unsigned long>(s.late),
                 static_cast<unsigned long>(s.skipped),
                 static_cast<unsigned long>(s.junk), static_cast<unsigned long>(s.overrun),
                 static_cast<unsigned long>(s.ferr), static_cast<unsigned long>(s.brk),
+                static_cast<unsigned long>(s.line_alarm),
                 static_cast<unsigned long>(s.work_max / (board::CPU_HZ / 1'000'000)), us(s.start_min, a),
                 us(s.start_max, b));
     for (unsigned k = 1; k <= bus::n(); k++) {
@@ -112,19 +120,29 @@ void cmd_stat()
         const int32_t avg = ns.ok ? static_cast<int32_t>(ns.off_sum / static_cast<int64_t>(ns.ok)) : 0;
         cdc::printf("N%u ok=%lu miss=%lu off=%s..", k, static_cast<unsigned long>(ns.ok),
                     static_cast<unsigned long>(ns.missed), us(ns.off_min, a));
-        cdc::printf("%s avg=%sus ferr=%s\r\n", us(ns.off_max, b), us(avg, c), steps(ns.ferr_max, a));
+        cdc::printf("%s avg=%sus ferr=%s\r\n", us(ns.off_max, b), us(avg, c), revs(ns.ferr_max, a));
     }
+}
+
+void cmd_sig()
+{
+    const sig::Stat s = sig::stat();
+    cdc::printf("SIG line=%u own=%u hold=%u probe=%u pulses=%lu probe_pulses=%lu at=%lu every=%lu\r\n",
+                sig::line_low() ? 0u : 1u, sig::own() ? 1u : 0u, s.holding ? 1u : 0u, s.probe_on ? 1u : 0u,
+                static_cast<unsigned long>(s.pulses), static_cast<unsigned long>(s.probe),
+                static_cast<unsigned long>(s.at_us), static_cast<unsigned long>(s.every));
 }
 
 void cmd_pos()
 {
-    char a[20], b[20];
+    char a[20], b[20], c[20];
     const uint8_t ena = bus::ena();
     for (unsigned k = 1; k <= bus::n(); k++) {
         const bus::Node nd = bus::node(k);
         const motion::Axis *ax = bus::axis(k);
-        cdc::printf("N%u %s st=0x%02X ena=%u tgt=%s pos=%s v=%ld\r\n", k, nd.seen ? "up" : "--", nd.status,
-                    (ena >> (k - 1)) & 1u, steps(nd.target, a), steps(nd.pos, b), static_cast<long>(ax->vel()));
+        const auto v = static_cast<int32_t>(std::llround(ax->vel() * xrbus::UNITS_PER_REV));
+        cdc::printf("N%u %s st=0x%02X ena=%u tgt=%s pos=%s v=%s\r\n", k, nd.seen ? "up" : "--", nd.status,
+                    (ena >> (k - 1)) & 1u, revs(nd.target, a), revs(nd.pos, b), revs(v, c));
     }
 }
 
@@ -229,6 +247,32 @@ void exec(char *line)
     } else if (!std::strcmp(c, "dump")) {
         bus::dump_arm(arg[1] && !std::strcmp(arg[1], "miss"));
         ok();
+    } else if (!std::strcmp(c, "sig")) {
+        const char *w = arg[1];
+        if (w == nullptr) {
+            cmd_sig();
+        } else if (!std::strcmp(w, "pulse")) {
+            if (!sig::pulse())
+                return err("busy");
+            ok();
+        } else if (!std::strcmp(w, "at") && num(arg[2], a1) && a1 >= 0) {
+            if (argc > 3 && !(num(arg[3], a2) && a2 >= 0))
+                return err("args");
+            if (!sig::pulse_at(static_cast<uint32_t>(a1), static_cast<uint32_t>(a2)))
+                return err("range");
+            ok();
+        } else if (!std::strcmp(w, "hold") && num(arg[2], a1) && a1 >= 0) {
+            sig::hold(static_cast<uint32_t>(a1));
+            ok();
+        } else if (!std::strcmp(w, "off")) {
+            sig::off();
+            ok();
+        } else if (!std::strcmp(w, "probe") && num(arg[2], a1)) {
+            sig::probe(a1 != 0);
+            ok();
+        } else {
+            err("args");
+        }
     } else if (!std::strcmp(c, "mon") && num(arg[1], a1)) {
         bus::set_monitor(a1 > 0 ? static_cast<uint32_t>(a1) : 0u);
         ok();
@@ -307,6 +351,8 @@ void poll()
     poll_mbx();
     poll_dump();
     poll_monitor();
+    if (const uint8_t e = bus::take_line_alarm(); e != 0)
+        cdc::printf("LINE ALARM %s: all nodes off\r\n", e == 2 ? "hold" : "node");
     if (const uint8_t d = bus::take_dropped(); d != 0)
         for (unsigned k = 1; k <= bus::n(); k++)
             if (d & (1u << (k - 1)))

@@ -26,10 +26,12 @@ std::array<uint8_t, MAX_FRAME> frame(const Cycle &c, unsigned &len)
     return buf;
 }
 
-// Наклон для поля VEL: скорость v (шаг/с) на цикле T → 1/VEL_SCALE шага за цикл.
+constexpr double U = UNITS_PER_REV; // единиц положения в обороте
+
+// Наклон для поля VEL: скорость v (единиц положения в секунду) на цикле T.
 int16_t vel_field(double v, double T)
 {
-    return static_cast<int16_t>(std::clamp<long long>(std::llround(v * T * VEL_SCALE), -32768, 32767));
+    return static_cast<int16_t>(std::clamp<long long>(std::llround(v * T / VEL_SCALE), -32768, 32767));
 }
 
 // ------------------------------------------------------------------ узел без мотора
@@ -44,7 +46,7 @@ void test_slave_clock()
     const double  ratio = 1.025;
     std::mt19937  rng(5);
     std::uniform_real_distribution<double> jit(-0.3e-6, 0.3e-6);
-    const double  v   = 3.7 * 3200 * 256; // 1/256 шага в секунду
+    const double  v   = 3.7 * U; // единиц положения в секунду
     const auto    loc = [&](double t) { return static_cast<uint32_t>(static_cast<uint64_t>(t * TICK_HZ * ratio)); };
 
     Cycle c;
@@ -63,7 +65,7 @@ void test_slave_clock()
             const double t0 = k_next * T_CYC + jit(rng);
             c.seq       = static_cast<uint8_t>(k_next);
             c.target[1] = static_cast<int32_t>(std::llround(v * (k_next + 1) * T_CYC)); // к началу следующего кадра
-            c.vel[1]    = vel_field(v / 256.0, T_CYC);
+            c.vel[1]    = vel_field(v, T_CYC);
             unsigned len;
             auto     buf = frame(c, len);
             const bool drop = k_next == 150 || k_next == 151; // два кадра пропали
@@ -94,8 +96,8 @@ void test_slave_clock()
     }
     // Ровно с отставанием в один цикл: положение узла в момент t — задание кадра, начавшегося
     // в t − T (а значит, v·t).
-    std::printf("  период по узлу %.1f тиков (истинный %.1f), приращение за период %d…%d (1/256 шага), "
-                "отклонение до %.1f (1/256 шага), пропущено кадров %u\n",
+    std::printf("  период по узлу %.1f тиков (истинный %.1f), приращение за период %d…%d (1/2^20 оборота), "
+                "отклонение до %.1f (1/2^20 оборота), пропущено кадров %u\n",
                 static_cast<double>(s.period()), T_CYC * TICK_HZ * ratio, lo, hi, worst, s.missed);
     CHECK_NEAR(s.period(), T_CYC * TICK_HZ * ratio, 0.002 * T_CYC * TICK_HZ * ratio);
     CHECK(hi - lo <= 3);
@@ -112,12 +114,12 @@ void test_slave_clock()
     CHECK(!s.active() && !s.ena());
 }
 
-// Ход по кривой x(t) (шаги, скорость — xv): кадры PV раз в T, узел опрашивается каждые 40 мкс.
+// Ход по кривой x(t) (обороты, скорость — xv): кадры PV раз в T, узел опрашивается каждые 40 мкс.
 // Ошибка узла — против x(t) (задание кадра k достигается к (k + 1)·T, то есть узел идёт по x(t)),
 // ошибка прямой — та же кривая, достроенная по прямой между точками кадров.
 struct CurveRes {
-    double  node = 0, lin = 0;            // наибольшая ошибка, шаги
-    int32_t dmin = INT32_MAX, dmax = INT32_MIN; // приращение узла за период, 1/256 шага
+    double  node = 0, lin = 0;            // наибольшая ошибка, обороты
+    int32_t dmin = INT32_MAX, dmax = INT32_MIN; // приращение узла за период, единицы положения
 };
 template <class X, class V>
 CurveRes run_curve(double T, double dur, X x, V xv, long drop = -1, double from = 0.0)
@@ -131,17 +133,17 @@ CurveRes run_curve(double T, double dur, X x, V xv, long drop = -1, double from 
     const double dt = 40e-6, t_rx = frame_len(1) * BYTE_NS * 1e-9;
     CurveRes res;
     long     k = 0;
-    double   start = 0;  // задание первого кадра, шаги
-    int64_t  out   = 0;  // сумма приращений, 1/256 шага
+    double   start = 0;  // задание первого кадра, обороты
+    int64_t  out   = 0;  // сумма приращений, единицы положения
     for (long i = 0; i * dt < dur; i++) {
         const double t = i * dt;
         while (k * T + t_rx <= t) {
             const double te = (k + 1) * T; // конец цикла кадра k
             c.seq       = static_cast<uint8_t>(k);
-            c.target[0] = static_cast<int32_t>(std::llround(x(te) * 256.0));
-            c.vel[0]    = vel_field(xv(te), T);
+            c.target[0] = static_cast<int32_t>(std::llround(x(te) * U));
+            c.vel[0]    = vel_field(xv(te) * U, T);
             if (k == 0)
-                start = c.target[0] / 256.0;
+                start = c.target[0] / U;
             if (k != drop) {
                 unsigned len;
                 auto     buf = frame(c, len);
@@ -155,7 +157,7 @@ CurveRes run_curve(double T, double dur, X x, V xv, long drop = -1, double from 
             continue; // период цикла ещё не измерен
         res.dmin = std::min(res.dmin, d);
         res.dmax = std::max(res.dmax, d);
-        res.node = std::max(res.node, std::fabs(start + static_cast<double>(out) / 256.0 - x(t)));
+        res.node = std::max(res.node, std::fabs(start + static_cast<double>(out) / U - x(t)));
         const double k0 = std::floor(t / T), f = t / T - k0;
         res.lin = std::max(res.lin, std::fabs(x(k0 * T) + (x((k0 + 1) * T) - x(k0 * T)) * f - x(t)));
     }
@@ -166,33 +168,35 @@ void test_slave_curve()
 {
     section("узел: кривая Эрмита по положению и скорости");
     params::set_defaults();
-    // Окружность R 1 мм при 1600 шагах/мм, 1000 мм/мин — координата X.
-    const double R = 1600.0, w = (1000.0 / 60.0) / 1.0;
+    // Ошибки — в микрометрах на винте 2 мм/об.
+    constexpr double UM = 2000.0;
+    // Окружность R 1 мм, 1000 мм/мин — координата X, в оборотах винта.
+    const double R = 1.0 / 2.0, w = (1000.0 / 60.0) / 1.0;
     const auto   x  = [&](double t) { return R * std::cos(w * t); };
     const auto   xv = [&](double t) { return -R * w * std::sin(w * t); };
     for (const double T : { 1e-3, 4e-3 }) {
         const CurveRes r = run_curve(T, 0.5, x, xv);
-        std::printf("  окружность R 1 мм, 1000 мм/мин, цикл %.0f мкс: ошибка узла %.4f шага, по прямой %.4f шага\n",
-                    T * 1e6, r.node, r.lin);
-        CHECK(r.node < 0.02);
+        std::printf("  окружность R 1 мм, 1000 мм/мин, цикл %.0f мкс: ошибка узла %.4f мкм, по прямой %.4f мкм\n",
+                    T * 1e6, r.node * UM, r.lin * UM);
+        CHECK(r.node * UM < 0.01);
         CHECK(r.node < r.lin / 3.0);
     }
     // Разгон с постоянным ускорением — кубическая кривая его повторяет.
-    const double a  = 100.0 * 3200.0; // шаг/с²
+    const double a  = 100.0; // об/с²
     const auto   xa = [&](double t) { return 0.5 * a * t * t; };
     const auto   va = [&](double t) { return a * t; };
     const CurveRes ra = run_curve(1e-3, 0.3, xa, va);
-    std::printf("  разгон 100 об/с²: ошибка узла %.4f шага, по прямой %.4f шага\n", ra.node, ra.lin);
-    CHECK(ra.node < 0.02);
+    std::printf("  разгон 100 об/с²: ошибка узла %.4f мкм, по прямой %.4f мкм\n", ra.node * UM, ra.lin * UM);
+    CHECK(ra.node * UM < 0.01);
     // Постоянная скорость, один кадр пропал: узел проходит его по касательной, без рывка.
-    const double v  = 5.0 * 3200.0;
+    const double v  = 5.0;
     const auto   xc = [&](double t) { return v * t; };
     const auto   vc = [&](double) { return v; };
     const CurveRes rc = run_curve(1e-3, 0.3, xc, vc, 150, 0.05);
-    std::printf("  ход 5 об/с, пропал кадр: приращение за период %d…%d (1/256 шага), ошибка %.4f шага\n",
-                rc.dmin, rc.dmax, rc.node);
+    std::printf("  ход 5 об/с, пропал кадр: приращение за период %d…%d (1/2^20 оборота), ошибка %.4f мкм\n",
+                rc.dmin, rc.dmax, rc.node * UM);
     CHECK(rc.dmax - rc.dmin <= 2);
-    CHECK(rc.node < 0.02);
+    CHECK(rc.node * UM < 0.02); // по касательной копится округление VEL (до 8 единиц за цикл)
 }
 
 void test_slave_frames()
@@ -259,6 +263,87 @@ void test_slave_frames()
     CHECK(!decode_reply(2, s.reply(), other));
 }
 
+void test_slave_line()
+{
+    section("узел: защёлка и авария по общей линии J3.3");
+    params::set_defaults();
+    Slave s;
+    s.config(1);
+    Cycle    c;
+    c.n = 1;
+    unsigned len;
+    auto     buf = frame(c, len);
+    const uint32_t t0 = 100'000;
+    s.frame_edge(t0);
+    CHECK(s.on_frame(std::span<const uint8_t>(buf).first(len), t0));
+    Reply r;
+
+    // Спад между отсчётами контура: положение — по прямой между ними.
+    s.line_track(t0 + 1000, 5000);
+    s.line_fall(t0 + 1000 + 320); // через 10 мкс после отсчёта
+    CHECK(s.latch().count == 0);
+    s.line_track(t0 + 1000 + 1280, 5000 + 4000); // следующий отсчёт через 40 мкс
+    Slave::Latch l = s.latch();
+    std::printf("  защёлка: %u, положение %d, время %u (0,1 мкс)\n", l.count, l.pos, l.time);
+    CHECK(l.count == 1 && l.pos == 5000 + 1000 && l.time == 413); // 1320 тиков = 41,25 мкс
+    CHECK(decode_reply(1, s.build_reply(), r) && (r.status & st::TP));
+    s.latch_ack(l.count);
+    CHECK(decode_reply(1, s.build_reply(), r) && !(r.status & st::TP));
+
+    // Отрицательное направление и переход через 2^31.
+    s.line_track(t0 + 10'000, INT32_MAX - 100);
+    s.line_fall(t0 + 10'000 + 640);
+    s.line_track(t0 + 10'000 + 1280, INT32_MIN + 99); // +200 единиц через край
+    l = s.latch();
+    CHECK(l.count == 2 && l.pos == INT32_MAX); // середина хода через край
+
+    // Спад засечён позже отсчёта (прерывание вклинилось перед записью отсчёта) — в следующем периоде.
+    s.line_track(t0 + 20'000, 0);
+    s.line_fall(t0 + 20'000 + 1300);
+    s.line_track(t0 + 20'000 + 1280, -1280);
+    CHECK(s.latch().count == 2);
+    s.line_track(t0 + 20'000 + 2560, -2560);
+    l = s.latch();
+    CHECK(l.count == 3 && l.pos == -1300);
+
+    // Авария — по опросу фона раз в 1 мс, начало «0» — по засечке спада. Импульс 20 мкс,
+    // попавший на опрос, аварией не считается.
+    uint32_t t = t0 + 40'000;
+    s.line_fall(t);
+    s.line_poll(t + 320, true);
+    s.line_poll(t + 32'000, false);
+    CHECK(!s.line_alarm());
+    // «0» без перерыва: авария на первом опросе через 1 мс от спада, «1» — снята.
+    t += 100'000;
+    s.line_fall(t);
+    uint32_t u = t + 5000;
+    for (; u - t < LINE_ALARM; u += 7000) {
+        s.line_poll(u, true);
+        CHECK(!s.line_alarm());
+    }
+    s.line_poll(u, true);
+    CHECK(s.line_alarm());
+    s.line_poll(u + 32'000, false);
+    CHECK(!s.line_alarm());
+    // Новый спад между опросами — «0» прерывался: отсчёт заново.
+    t = u + 100'000;
+    s.line_poll(t, true);
+    s.line_fall(t + 31'000);
+    s.line_poll(t + 32'000, true);
+    CHECK(!s.line_alarm());
+    s.line_poll(t + 62'000, true);
+    CHECK(!s.line_alarm());
+    s.line_poll(t + 63'000, true);
+    CHECK(s.line_alarm());
+    // «0» без засечки (линия была в «0» до включения прерывания) — от первого опроса.
+    s.line_poll(t + 100'000, false);
+    s.line_poll(t + 110'000, true);
+    s.line_poll(t + 110'000 + LINE_ALARM - 1, true);
+    CHECK(!s.line_alarm());
+    s.line_poll(t + 110'000 + LINE_ALARM, true);
+    CHECK(s.line_alarm());
+}
+
 // ------------------------------------------------------------------ узел в приложении
 
 struct Bench {
@@ -267,8 +352,8 @@ struct Bench {
     long     k = 0;      // номер следующего кадра
     double   t = 0;      // время модели
     bool     send = true;
-    int64_t  target = 0; // задание мастера, 1/256 шага
-    double   vel    = 0; // скорость задания на конце цикла, шаг/с
+    int64_t  target = 0; // задание мастера, единицы положения (1/2^20 оборота)
+    double   vel    = 0; // скорость задания на конце цикла, единиц/с
     Reply    last{};
 
     void tick()
@@ -299,7 +384,7 @@ struct Bench {
         for (long n = std::lround(sec / rig.period); n > 0; n--)
             tick();
     }
-    double shaft_steps() const { return rig.m.turns() * g_par[P_STEPS_REV]; }
+    double shaft_revs() const { return rig.m.turns(); }
 };
 
 void test_app()
@@ -322,14 +407,15 @@ void test_app()
     CHECK(g_ctl.state == ctl::State::off && g_xrbus.active() && !(b.last.status & st::OP));
     CHECK(b.last.status & st::EN);
     const int32_t p0 = b.last.pos;
-    std::printf("  положение по шине %d (1/256 шага), вал %.3f шага\n", p0, b.shaft_steps());
+    std::printf("  положение по шине %d (1/2^20 оборота), вал %.5f оборота\n", p0, b.shaft_revs());
     // Ноль энкодера модели — с точностью до целого оборота: сравнение по модулю оборота.
-    const double spr = g_par[P_STEPS_REV];
-    const double dp  = std::remainder(p0 / 256.0 - b.shaft_steps(), spr);
-    CHECK_ABS_LE(dp, 0.2);
+    const double dp = std::remainder(p0 / U - b.shaft_revs(), 1.0);
+    CHECK_ABS_LE(dp, 1e-4);
+    // Steps/rev в сборке «шина» не действует: положение в оборотах при любом значении.
+    CHECK(g_par[P_STEPS_REV] == 3200 && g_ctl.cfg().steps_rev == BUS_STEPS_REV);
 
     // Задание далеко от положения: включение отклонено.
-    b.target = p0 + 10 * 256;
+    b.target = p0 + static_cast<int64_t>(U / 320); // 1/320 оборота
     b.c.ena  = 1;
     b.run(0.05);
     CHECK(g_ctl.state == ctl::State::off && (b.last.status & st::ALIGN));
@@ -339,17 +425,17 @@ void test_app()
     CHECK(g_ctl.state == ctl::State::run && (b.last.status & st::OP) && !(b.last.status & st::ALIGN));
 
     // Ход по трапеции: 3 оборота, 600 об/мин, 100 об/с² — задание мастера раз в цикл.
-    const double steps = 3.0 * g_par[P_STEPS_REV], vmax = 10.0 * g_par[P_STEPS_REV], acc = 100.0 * g_par[P_STEPS_REV];
-    const double start_shaft = b.shaft_steps();
+    const double revs = 3.0, vmax = 10.0, acc = 100.0;
+    const double start_shaft = b.shaft_revs();
     double  pos = 0, vel = 0, worst = 0;
     int64_t base = b.target;
     const long cycles = static_cast<long>(1.0 / T_CYC);
     for (long i = 0; i < cycles; i++) {
-        const double left = steps - pos;
+        const double left = revs - pos;
         vel = std::min({ vel + acc * T_CYC, vmax, std::sqrt(2.0 * acc * std::max(left, 0.0)) });
-        pos = std::min(pos + vel * T_CYC, steps);
-        b.target = base + std::llround(pos * 256.0);
-        b.vel    = pos < steps ? vel : 0.0;
+        pos = std::min(pos + vel * T_CYC, revs);
+        b.target = base + std::llround(pos * U);
+        b.vel    = pos < revs ? vel * U : 0.0;
         for (int n = 0; n < 25; n++) {
             b.tick();
             // Задание мастера отстаёт на цикл; ошибка — от задания на момент t − T.
@@ -357,12 +443,12 @@ void test_app()
         }
     }
     b.run(0.3);
-    const double moved = b.shaft_steps() - start_shaft;
-    std::printf("  ход: %.3f шага из %.0f, ошибка слежения до %.3f°, отчёт узла %d, задание %lld\n", moved, steps,
+    const double moved = b.shaft_revs() - start_shaft;
+    std::printf("  ход: %.5f оборота из %.0f, ошибка слежения до %.3f°, отчёт узла %d, задание %lld\n", moved, revs,
                 worst, b.last.pos, static_cast<long long>(b.target));
-    CHECK_NEAR(moved, steps, 0.05);
+    CHECK_NEAR(moved, revs, 2e-5);
     CHECK_ABS_LE(worst, 1.0);
-    CHECK(std::abs(static_cast<int32_t>(static_cast<uint32_t>(b.last.pos) - static_cast<uint32_t>(b.target))) <= 64);
+    CHECK(std::abs(static_cast<int32_t>(static_cast<uint32_t>(b.last.pos) - static_cast<uint32_t>(b.target))) <= 82); // 1/12800 оборота
     CHECK(g_ctl.state == ctl::State::run && (b.last.status & st::IN_POS));
 
     // Почтовый ящик по ходу работы: чтение регистра команд не мешает.
@@ -399,23 +485,95 @@ void test_app()
     b.run(0.1);
     CHECK(g_ctl.state == ctl::State::run && g_ctl.faults == 0);
     {
-        const double  s0 = b.shaft_steps();
+        const double  s0 = b.shaft_revs();
         const int64_t q0 = b.target;
         const long    n  = static_cast<long>(0.5 / T_CYC);
         for (long i = 0; i <= n; i++) {
             const double x = 0.5 - 0.5 * std::cos(std::numbers::pi * static_cast<double>(i) / static_cast<double>(n));
-            b.target       = q0 + std::llround(spr * 256.0 * x);
-            b.vel          = spr * 0.5 * std::numbers::pi / (static_cast<double>(n) * T_CYC) *
+            b.target       = q0 + std::llround(U * x);
+            b.vel          = U * 0.5 * std::numbers::pi / (static_cast<double>(n) * T_CYC) *
                     std::sin(std::numbers::pi * static_cast<double>(i) / static_cast<double>(n));
             for (int k = 0; k < 25; k++)
                 b.tick();
         }
         b.run(0.3);
-        std::printf("  Dir invert: вал %.3f шага на задание +%.0f, отчёт узла − задание %d\n", b.shaft_steps() - s0,
-                    spr, static_cast<int32_t>(static_cast<uint32_t>(b.last.pos) - static_cast<uint32_t>(b.target)));
-        CHECK_NEAR(b.shaft_steps() - s0, -spr, 0.05);
-        CHECK(std::abs(static_cast<int32_t>(static_cast<uint32_t>(b.last.pos) - static_cast<uint32_t>(b.target))) <= 64);
+        std::printf("  Dir invert: вал %.5f оборота на задание +1, отчёт узла − задание %d\n", b.shaft_revs() - s0,
+                    static_cast<int32_t>(static_cast<uint32_t>(b.last.pos) - static_cast<uint32_t>(b.target)));
+        CHECK_NEAR(b.shaft_revs() - s0, -1.0, 2e-5);
+        CHECK(std::abs(static_cast<int32_t>(static_cast<uint32_t>(b.last.pos) - static_cast<uint32_t>(b.target))) <= 82); // 1/12800 оборота
     }
+
+    // Общая линия J3.3, ход на постоянной скорости: защёлка ложится на прямую между отсчётами.
+    {
+        const int64_t q0 = b.target;
+        const double  v  = 2.0 * U; // 2 об/с
+        b.vel            = v;
+        long long lw     = 0;
+        for (long i = 0; i < 200; i++) {
+            b.target = q0 + std::llround(v * T_CYC * static_cast<double>(i + 1));
+            for (int n = 0; n < 25; n++) {
+                if (i > 50 && n == 7) {
+                    const uint32_t ta = g_ctl.bus_now;
+                    const int32_t  pa = g_xrbus.position();
+                    const uint32_t tf = ta + static_cast<uint32_t>(i % 40) * 32; // 0…39 мкс после отсчёта
+                    g_xrbus.line_fall(tf);
+                    b.tick();
+                    const uint32_t tb = g_ctl.bus_now;
+                    const int32_t  pb = g_xrbus.position();
+                    const double   e  = pa + static_cast<double>(pb - pa) * (tf - ta) / static_cast<double>(tb - ta);
+                    const Slave::Latch l = g_xrbus.latch();
+                    uint16_t           cnt = 0;
+                    CHECK(regs::read_input(regs::i_tp_count, cnt) == regs::Err::ok && cnt == l.count); // и подтвердить
+                    lw = std::max(lw, std::llabs(std::llround(e) - l.pos));
+                } else {
+                    b.tick();
+                }
+            }
+        }
+        std::printf("  защёлка на ходу 2 об/с: отклонение от прямой до %lld (1/2^20 оборота)\n", lw);
+        CHECK(lw <= 1);
+        b.vel = 0;
+        b.run(0.2);
+        CHECK(g_ctl.state == ctl::State::run && !(b.last.status & st::TP));
+    }
+
+    // Импульс 20 мкс на линии — не авария; «0» дольше 1 мс — авария LINE, линию привод не держит.
+    // Спад засекает прерывание (EXTI12) — здесь вызов line_fall; авария — через 1–2 мс (опрос фона).
+    host::line_ext = true;
+    g_xrbus.line_fall(b.rig.bus_time());
+    b.run(20e-6);
+    host::line_ext = false;
+    b.run(0.01);
+    CHECK(g_ctl.state == ctl::State::run && host::alarm);
+    host::line_ext = true;
+    g_xrbus.line_fall(b.rig.bus_time());
+    b.run(0.0009);
+    CHECK(g_ctl.state == ctl::State::run);
+    b.run(0.0013);
+    CHECK(g_ctl.state == ctl::State::fault && g_ctl.faults == ctl::flt::LINE && host::alarm);
+    // ENA снят и поднят, пока линия в «0»: авария сброшена, но включиться нельзя.
+    b.c.ena = 0;
+    b.run(0.05);
+    b.target = b.last.pos;
+    b.c.ena  = 1;
+    b.run(0.05);
+    CHECK(g_ctl.state == ctl::State::off && g_ctl.faults == 0);
+    host::line_ext = false;
+    b.run(0.05);
+    CHECK(g_ctl.state == ctl::State::run);
+
+    // Своя авария (кадры пропали) держит линию в «0».
+    b.send = false;
+    b.run(0.006);
+    CHECK(g_ctl.state == ctl::State::fault && (g_ctl.faults & ctl::flt::BUS_LOST) && !host::alarm && hal::line_low());
+    b.send  = true;
+    b.c.ena = 0;
+    b.run(0.05);
+    CHECK(!host::alarm); // авария не сброшена — линия держится
+    b.target = b.last.pos;
+    b.c.ena  = 1;
+    b.run(0.1);
+    CHECK(g_ctl.state == ctl::State::run && g_ctl.faults == 0 && host::alarm);
     g_host_bus_mode = false;
 }
 
@@ -487,6 +645,7 @@ int main()
     test_slave_clock();
     test_slave_curve();
     test_slave_frames();
+    test_slave_line();
     test_app();
     test_hsi_trim(0.0025);
     test_hsi_trim(-0.01);

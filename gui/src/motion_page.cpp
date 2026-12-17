@@ -193,7 +193,8 @@ void MotionPage::update_enabled()
 void MotionPage::on_telemetry(const Telemetry &t)
 {
     update_enabled();
-    const auto spr = dev_->param(P_STEPS_REV).value_or(0);
+    // Положение в регистрах — в шагах Steps/rev, в сборке «шина» — в 1/4096 оборота.
+    const int spr = t.has(regs::ST_BUS) ? 4096 : static_cast<int>(dev_->param(P_STEPS_REV).value_or(0));
     pos_->setText(spr ? tr("%1 об").arg(static_cast<double>(t.pos) / spr, 0, 'f', 3) : QString::number(t.pos));
     speed_->setText(tr("%1 об/мин").arg(t.speed_rpm, 0, 'f', 1));
     err_->setText(u"%1°"_s.arg(t.pos_err_deg, 0, 'f', 2));

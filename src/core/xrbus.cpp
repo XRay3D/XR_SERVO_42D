@@ -42,7 +42,8 @@ bool Slave::reply_slot(uint8_t hdr, uint32_t t0, uint32_t &at) const
 std::span<const uint8_t, REPLY_LEN> Slave::build_reply()
 {
     const auto status = static_cast<uint8_t>(drive_bits_ | app_bits_ | (mbx_flag_ ? st::MBX : 0u) |
-                                             (mbx_err_ ? st::MBX_ERR : 0u));
+                                             (mbx_err_ ? st::MBX_ERR : 0u) |
+                                             (tp_count_.get() != tp_ack_ ? st::TP : 0u));
     const auto back = static_cast<uint8_t>(front_.get() ^ 1u);
     encode_reply(node_, { status, pos_, mbx_val_ }, rbuf_[back]);
     front_ = back;
@@ -155,7 +156,7 @@ int32_t Slave::advance(uint32_t now)
         } else {
             prev_ = fed_ = st.target;
         }
-        m1_      = static_cast<float>(st.vel) * static_cast<float>(256 / VEL_SCALE);
+        m1_      = static_cast<float>(st.vel * VEL_SCALE);
         cur_     = st.target;
         dlt_     = static_cast<float>(static_cast<int32_t>(static_cast<uint32_t>(cur_) - static_cast<uint32_t>(prev_)));
         // Эрмит: (3f²−2f³)·Δ + (f³−2f²+f)·m0 + (f³−f²)·m1 по степеням f.
@@ -175,6 +176,79 @@ int32_t Slave::advance(uint32_t now)
 }
 
 void Slave::restart(int32_t pos) { fed_ = pos; }
+
+void Slave::line_fall(uint32_t t)
+{
+    // Время от начала последнего кадра на линии (засечка старт-бита, кадр ещё может идти), 0,1 мкс
+    // (по часам узла; их подстройка держит их у кварца мастера).
+    constexpr uint32_t TPU = TICK_HZ / 1'000'000, LIM = 0xFFFFu * TPU / 10u;
+    const uint32_t     d   = std::min(t - edge_t_, LIM);
+    fall_t_   = t;
+    fall_rel_ = static_cast<uint16_t>((d * 10u + TPU / 2) / TPU);
+    fall_seq_.fetch_add(1);
+}
+
+void Slave::line_latch(uint32_t now, int32_t pos)
+{
+    // Защёлка: положение в момент спада — по прямой между двумя отсчётами энкодера (40 мкс).
+    const uint32_t s   = fall_seq_.get();
+    const uint32_t tf  = fall_t_;
+    const uint16_t rel = fall_rel_;
+    const auto span = static_cast<int32_t>(now - trk_t_), into = static_cast<int32_t>(tf - trk_t_);
+    // Прерывание вклинилось посреди чтения или спад позже этого отсчёта — в следующем периоде.
+    if (fall_seq_.get() != s || (trk_ok_ && span > 0 && into >= span))
+        return;
+    fall_seen_ = s;
+    // Только запись: прямую между отсчётами считает фон при чтении (latch()) — контуру дешевле.
+    if (trk_ok_ && span > 0 && into >= 0) {
+        tp_into_ = static_cast<uint32_t>(into);
+        tp_span_ = static_cast<uint32_t>(span);
+        tp_p0_   = trk_pos_;
+    } else {
+        tp_into_ = tp_span_ = 0;
+    }
+    tp_p1_   = pos;
+    tp_time_ = rel;
+    tp_count_.set(static_cast<uint16_t>(tp_count_.get() + 1u));
+}
+
+void Slave::line_poll(uint32_t now, bool low)
+{
+    // Авария: «0» без перерыва дольше LINE_ALARM. Начало «0» — время последнего спада (засечка
+    // прерывания), если он был с прошлого опроса; иначе — время опроса (линия была в «0» ещё до
+    // включения прерывания). Новый спад — значит, «0» прерывался: отсчёт заново.
+    const uint32_t s = fall_seq_.get();
+    if (!low) {
+        low_ = line_alarm_ = false;
+    } else if (!low_ || s != poll_seq_) {
+        low_       = true;
+        low_since_ = s != poll_seq_ ? fall_t_ : now;
+    } else if (static_cast<int32_t>(now - low_since_) >= static_cast<int32_t>(LINE_ALARM)) {
+        line_alarm_ = true;
+    }
+    poll_seq_ = s;
+}
+
+Slave::Latch Slave::latch() const
+{
+    // Быстрый контур выше фона: если защёлка сменилась посреди чтения — прочесть ещё раз.
+    for (;;) {
+        const uint16_t c    = tp_count_.get();
+        const uint32_t into = tp_into_, span = tp_span_;
+        const int32_t  p0 = tp_p0_, p1 = tp_p1_;
+        const uint16_t time = tp_time_;
+        if (tp_count_.get() != c)
+            continue;
+        int32_t p = p1;
+        if (span != 0) {
+            const auto    d = static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(p1) - static_cast<uint32_t>(p0)));
+            const int64_t x = d * into;
+            const int64_t q = (x >= 0 ? x + span / 2 : x - span / 2) / static_cast<int64_t>(span);
+            p = static_cast<int32_t>(static_cast<uint32_t>(p0) + static_cast<uint32_t>(q));
+        }
+        return { c, p, time };
+    }
+}
 
 bool Slave::lost(uint32_t now) const
 {

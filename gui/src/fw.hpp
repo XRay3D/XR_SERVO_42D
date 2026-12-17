@@ -108,7 +108,7 @@ inline QString param_help(Par p)
     case P_ACC_FF:     return u"Упреждение по ускорению. Если ось звенит на резких траекториях — снизить."_s;
     case P_OBS_BW:     return u"Полоса наблюдателя скорости: выше — меньше запаздывание, больше шум. Обычно 300–600."_s;
     case P_SMOOTH:     return u"Сглаживание задания STEP/DIR: тише на грубом делении шага. Вносит такую же задержку."_s;
-    case P_STEPS_REV:  return u"Шагов STEP на оборот вала (электронный редуктор)."_s;
+    case P_STEPS_REV:  return u"Шагов STEP на оборот вала (электронный редуктор). В сборке «шина» не действует: положение там — в долях оборота."_s;
     case P_STEP_EDGE:  return u"Фронт импульса STEP, по которому считается шаг."_s;
     case P_DIR_INV:    return u"Обратить направление вращения."_s;
     case P_EN_MODE:    return u"Активный уровень входа EN; Always — мотор включён всегда."_s;
@@ -189,6 +189,7 @@ inline QString fault_text(unsigned bit)
         "быстрый контур не уложился в период ШИМ",
         "перезагрузка от сторожевого таймера",
         "шина XRbus: кадры мастера перестали приходить",
+        "шина XRbus: авария по общей линии J3.3 (другой привод или мост)",
     };
     static_assert(std::size(NAMES) == ctl::flt::COUNT);
     return bit < std::size(NAMES) ? QString::fromUtf8(NAMES[bit]) : u"бит %1"_s.arg(bit);
@@ -204,7 +205,7 @@ inline constexpr StatusBit STATUS_BITS[] = {
     { regs::ST_CALIBRATED, "калиброван" }, { regs::ST_I2T_LIMIT, "предел I²t" },
     { regs::ST_DIRTY, "не сохранено" },  { regs::ST_REBOOT, "нужна перезагрузка" },
     { regs::ST_SERVICE, "сервисный режим" }, { regs::ST_TEST, "тестовый ход" },
-    { regs::ST_BUSY, "выполняется команда" },
+    { regs::ST_BUSY, "выполняется команда" }, { regs::ST_BUS, "шина" },
 };
 
 inline QString cal_error_text(unsigned e)

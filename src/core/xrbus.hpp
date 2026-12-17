@@ -8,7 +8,7 @@
 //   build_reply() — сразу после on_frame(): ответ к следующему окну, в запасной буфер;
 //   on_frame()  — низкоприоритетное прерывание (кадр целиком, время его начала): CRC, задание,
 //                 почтовый ящик. Быстрый контур его прерывает: разбор с CRC — до 16 мкс;
-//   advance()   — быстрый контур, каждый период: приращение задания, 1/256 шага;
+//   advance()   — быстрый контур, каждый период: приращение задания, 1/2²⁰ оборота;
 //   restart()   — быстрый контур при включении мотора по шине;
 //   snapshot()  — быстрый контур: состояние привода и положение для ответа;
 //   poll()      — фон: запросы почтового ящика (регистры — те же, что у Modbus).
@@ -20,7 +20,15 @@
 namespace xrbus {
 
 inline constexpr uint32_t TICK_HZ     = 32'000'000;
-inline constexpr int32_t  ALIGN_TOL   = 4 * 256; // включение — при |задание − положение| ≤ 4 шага
+// Тракт задания в сборке «шина» считает «шагами» по 1/4096 оборота с долями 1/256 (CmdFilter):
+// доля = единица шины, 1/2²⁰ оборота. Параметр Steps/rev в этой сборке не действует.
+inline constexpr uint32_t BUS_STEPS_REV = 4096;
+static_assert(BUS_STEPS_REV * 256 == UNITS_PER_REV);
+inline constexpr int32_t  ALIGN_TOL   = UNITS_PER_REV / 800; // включение — при |задание − положение| ≤ 0,45°
+// Общая линия J3.3 (вход и выход PA12, монтажное ИЛИ всех приводов и моста, активный «0»):
+// короткий импульс — событие (щуп, концевик): каждый привод защёлкивает положение по спаду;
+// «0» дольше LINE_ALARM — авария для всех (её держит привод со своей аварией или мост).
+inline constexpr uint32_t LINE_ALARM = TICK_HZ / 1000; // 1 мс
 inline constexpr unsigned LOST_CYCLES = 3;       // столько циклов без кадра — авария
 inline constexpr uint32_t PERIOD_MIN  = TICK_HZ / 10'000; // 100 мкс
 inline constexpr uint32_t PERIOD_MAX  = TICK_HZ / 100;    // 10 мс
@@ -73,13 +81,13 @@ public:
     // Кадр от SYNC до CRC, t0 — время спада старт-бита SYNC. false — CRC не сошлась.
     bool on_frame(std::span<const uint8_t> frame, uint32_t t0);
 
-    // Быстрый контур: приращение задания к моменту now, 1/256 шага.
+    // Быстрый контур: приращение задания к моменту now, 1/2²⁰ оборота.
     int32_t advance(uint32_t now);
     // Включение мотора по шине: задание продолжается от фактического положения pos.
     void restart(int32_t pos);
     // Кадров нет дольше LOST_CYCLES циклов.
     bool lost(uint32_t now) const;
-    // Состояние привода для ответа (биты OP, FAULT, IN_POS, CAL) и положение, 1/256 шага.
+    // Состояние привода для ответа (биты OP, FAULT, IN_POS, CAL) и положение, 1/2²⁰ оборота.
     void snapshot(uint8_t drive_bits, int32_t pos)
     {
         drive_bits_ = drive_bits;
@@ -87,6 +95,34 @@ public:
     }
     // Биты, которые ставит фон (EN, ALIGN).
     void set_app_bits(uint8_t bits) { app_bits_ = bits; }
+
+    // Линия J3.3. Защёлка: положение в момент спада (1/2²⁰ оборота, как POS), время спада от
+    // начала последнего принятого кадра (0,1 мкс), номер (растёт на 1 за спад).
+    struct Latch {
+        uint16_t count = 0;
+        int32_t  pos   = 0;
+        uint16_t time  = 0;
+    };
+    // Прерывание засечки начала кадра (спад старт-бита SYNC): время узла. От него — время защёлки.
+    void frame_edge(uint32_t t) { edge_t_ = t; }
+    // Прерывание спада линии: t — время узла (тики TICK_HZ).
+    void line_fall(uint32_t t);
+    // Быстрый контур, каждый период после расчёта положения: now — время отсчёта энкодера,
+    // pos — положение на этот момент. Без нового спада — только запись отсчёта.
+    void line_track(uint32_t now, int32_t pos)
+    {
+        if (fall_seq_.get() != fall_seen_) [[unlikely]]
+            line_latch(now, pos);
+        trk_ok_  = true;
+        trk_t_   = now;
+        trk_pos_ = pos;
+    }
+    // Фон: now — время узла, low — линия сейчас в «0». Начало «0» — по засечке спада.
+    void line_poll(uint32_t now, bool low);
+    bool line_alarm() const { return line_alarm_; } // «0» дольше LINE_ALARM
+    // Фон: защёлка целиком; ack — мастер её прочёл, бит TP гаснет.
+    Latch latch() const;
+    void  latch_ack(uint16_t count) { tp_ack_ = count; }
 
     // Фон.
     void    poll();
@@ -123,6 +159,7 @@ private:
     bool     ena_ = false, active_ = false;
     int32_t  target_ = 0;
     uint32_t last_rx_t0_ = 0;
+    uint32_t edge_t_ = 0;        // засечка начала последнего кадра (прерывание, ещё до разбора)
     uint32_t nominal_ns_ = 0;    // период мастера из кадров без запроса ящика
     std::array<std::array<uint8_t, REPLY_LEN>, 2> rbuf_{};
     Shared<uint8_t> front_{ 0 };
@@ -134,14 +171,30 @@ private:
     uint16_t mbx_val_ = 0;
     // Состояние привода (пишет быстрый контур и фон).
     uint8_t  drive_bits_ = 0, app_bits_ = 0;
+    void     line_latch(uint32_t now, int32_t pos);
     int32_t  pos_ = 0;
+    // Линия J3.3: спад (пишет прерывание), отслеживание и защёлка (быстрый контур), подтверждение (фон).
+    Shared<uint32_t> fall_seq_;
+    uint32_t fall_t_ = 0;
+    uint16_t fall_rel_ = 0;
+    uint32_t fall_seen_ = 0;
+    bool     trk_ok_ = false;    // есть прошлый отсчёт
+    uint32_t trk_t_ = 0;
+    int32_t  trk_pos_ = 0;
+    bool     low_ = false, line_alarm_ = false; // фон
+    uint32_t low_since_ = 0, poll_seq_ = 0;
+    Shared<uint16_t> tp_count_;
+    uint32_t tp_into_ = 0, tp_span_ = 0; // спад через into тиков после отсчёта p0, следующий — через span (0 — без прямой)
+    int32_t  tp_p0_ = 0, tp_p1_ = 0;
+    uint16_t tp_time_ = 0;
+    uint16_t tp_ack_ = 0;
     // Быстрый контур: отрезок задания и часы.
     uint32_t seen_ = 0;          // последний обработанный seq_
     bool     have_ = false;      // задание есть
     uint32_t seg_t0_ = 0, last_t0_ = 0;
     int32_t  prev_ = 0, cur_ = 0, fed_ = 0;
     // Отрезок от prev_: d(f) = f·(c1 + f·(c2 + f·c3)) — кривая Эрмита с наклонами m0 = c1 и m1_
-    // на концах (1/256 шага за цикл), коэффициенты считаются при приёме кадра; dlt_ = cur_ − prev_.
+    // на концах (1/2²⁰ оборота за цикл), коэффициенты считаются при приёме кадра; dlt_ = cur_ − prev_.
     float    c1_ = 0.0f, c2_ = 0.0f, c3_ = 0.0f, m1_ = 0.0f, dlt_ = 0.0f;
     float    period_ = 0.0f;     // тики
     float    inv_period_ = 0.0f;
@@ -157,7 +210,7 @@ private:
 
     struct Point {
         int32_t pos;   // задание
-        float   slope; // наклон, 1/256 шага за цикл
+        float   slope; // наклон, 1/2²⁰ оборота за цикл
     };
     float   phase(uint32_t t) const; // доля цикла от начала отрезка, с пределом достройки
     int32_t at(uint32_t t) const;    // задание в момент t

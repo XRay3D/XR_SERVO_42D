@@ -28,7 +28,9 @@ inline constexpr unsigned KEY_MENU  = 0x04;
 unsigned keys();               // маска нажатых кнопок
 bool     en_pin();             // уровень на выводе МК nEN: true = высокий (оптрон выключен)
 void     led(bool on);
-void     alarm_pin(bool high); // PA12: высокий уровень открывает внешний транзистор
+void     alarm_pin(bool high); // PA12: высокий уровень открывает внешний транзистор; в сборке «шина» —
+                               // открытый сток на общую линию J3.3: false держит её в «0»
+bool     line_low();           // сборка «шина»: общая линия J3.3 (PA12) сейчас в «0»
 float    mcu_temp_c();         // температура кристалла
 bool     service_mode();       // SWD оставлен включённым, кнопки MENU и NEXT недоступны
 void     swd_on();             // включить SWD сейчас: MENU и NEXT не работают до выключения питания

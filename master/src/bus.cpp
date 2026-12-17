@@ -1,5 +1,6 @@
 #include "bus.hpp"
 #include "board.hpp"
+#include "sigline.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -60,6 +61,11 @@ uint32_t s_baud = BAUD;
 uint8_t  s_ena = 0;       // запрошено фоном
 uint8_t  s_ena_on = 0;    // действует в кадрах
 uint8_t  s_dropped = 0;
+// Общая линия J3.3 (PendSV).
+bool     s_line_low = false, s_line_alarm = false;
+uint32_t s_line_t = 0;      // DWT: начало «0»
+uint8_t  s_line_event = 0;  // для фона: 1 — авария привода, 2 — удержание мостом
+inline constexpr uint32_t LINE_ALARM_CYC = board::CPU_HZ / 1000; // 1 мс
 std::array<uint32_t, MAX_N> s_ena_ms{};  // время включения или последнего OP
 std::array<Node, MAX_N> s_node{};
 std::array<motion::Axis, MAX_N> s_axis{};
@@ -204,6 +210,26 @@ void build()
     const unsigned n      = s_n;
     const double   dt     = static_cast<double>(s_period_us) * 1e-6;
 
+    // Общая линия: «0» дольше 1 мс — авария привода (свой импульс — не в счёт) или удержание
+    // мостом: всё выключить. Приводы сами уходят в аварию LINE; ENA снят — после аварии их
+    // включает только новый подъём ENA.
+    const bool held = sig::holding();
+    if (sig::line_low() && (held || !sig::own())) {
+        if (!s_line_low) {
+            s_line_low = true;
+            s_line_t   = s_t_cycle;
+        } else if (!s_line_alarm && s_t_cycle - s_line_t >= LINE_ALARM_CYC) {
+            s_line_alarm = true;
+            s_stat.line_alarm++;
+            s_line_event = held ? 2 : 1;
+            s_ena        = 0;
+            for (auto &ax : s_axis)
+                ax.halt();
+        }
+    } else {
+        s_line_low = s_line_alarm = false;
+    }
+
     // Включение: задание включаемого узла уже стоит на его положении (ниже, пока узел выключен).
     const uint8_t rise = static_cast<uint8_t>(s_ena & ~s_ena_on);
     for (unsigned i = 0; i < n; i++)
@@ -232,14 +258,16 @@ void build()
         Node         &nd = s_node[i];
         if (!(s_ena_on & (1u << i))) {
             if (nd.seen)
-                ax.reset(static_cast<double>(nd.pos) / 256.0);
+                ax.reset(static_cast<double>(nd.pos) / UNITS_PER_REV);
         } else {
             ax.step(dt);
         }
-        nd.target   = static_cast<int32_t>(static_cast<uint32_t>(std::llround(ax.pos() * 256.0)));
+        // Обороты → 1/2²⁰ оборота по модулю 2³² (узлу важна разность соседних заданий).
+        nd.target   = static_cast<int32_t>(static_cast<uint32_t>(std::llround(ax.pos() * UNITS_PER_REV)));
         c.target[i] = nd.target;
-        // Наклон на конце цикла: скорость в шагах за цикл, 1/VEL_SCALE шага.
-        const long long v = (s_ena_on & (1u << i)) ? std::llround(ax.vel() * dt * VEL_SCALE) : 0;
+        // Наклон на конце цикла: VEL_SCALE единиц положения за цикл.
+        const long long v =
+            (s_ena_on & (1u << i)) ? std::llround(ax.vel() * dt * (UNITS_PER_REV / VEL_SCALE)) : 0;
         c.vel[i] = static_cast<int16_t>(std::clamp<long long>(v, INT16_MIN, INT16_MAX));
     }
     s_hist[s_num & 3]     = c.target;
@@ -290,6 +318,7 @@ extern "C" void TIMER5_IRQHandler()
 {
     const uint32_t now = DWT->CYCCNT;
     TIMER_INTF(TIMER5) = ~TIMER_INTF_UPIF;
+    sig::on_cycle(); // импульс на общей линии в заданный момент цикла
     uint8_t tx   = NONE;
     bool    skip = false;
     if (s_ready && s_frame[s_build].skip) { // номер кадра пропадает, как при потере на линии
@@ -475,6 +504,7 @@ bool start()
         s_cur_skip = false;
         s_cur_tx  = NONE;
         s_prev_tx = NONE;
+        s_line_low = s_line_alarm = false;
         s_running = true;
         build(); // первый кадр
     }
@@ -614,6 +644,14 @@ bool dump_take(Dump &d)
     d            = s_dump;
     s_dump_state = DumpState::off;
     return true;
+}
+
+uint8_t take_line_alarm()
+{
+    Lock l;
+    const uint8_t e = s_line_event;
+    s_line_event    = 0;
+    return e;
 }
 
 uint8_t take_dropped()

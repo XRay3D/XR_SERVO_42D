@@ -35,7 +35,8 @@ inline constexpr uint32_t ADC_OFFSET  = 1u << 7; // смещение усили�
 inline constexpr uint32_t OVERRUN     = 1u << 8; // быстрый контур не уложился в период
 inline constexpr uint32_t WATCHDOG    = 1u << 9; // предыдущий сброс — от сторожевого таймера
 inline constexpr uint32_t BUS_LOST    = 1u << 10; // XRbus: мотор вёл шину, а кадры перестали приходить
-inline constexpr unsigned COUNT       = 11;
+inline constexpr uint32_t LINE        = 1u << 11; // XRbus: общая линия J3.3 в «0» дольше 1 мс — авария другого узла
+inline constexpr unsigned COUNT       = 12;
 inline constexpr uint32_t ALL         = (1u << COUNT) - 1;
 } // namespace flt
 
@@ -267,7 +268,7 @@ struct Ctl {
     // АЦП: сырые отсчёты токов и напряжения питания; step_delta — шаги за период.
     // XRbus: время узла (тики xrbus::TICK_HZ) на момент замера; ставит драйвер до fast_begin().
     uint32_t bus_now = 0;
-    // Фактическое положение в единицах шины: 1/256 шага Steps/rev, со знаком Dir invert.
+    // Фактическое положение в единицах шины: 1/2²⁰ оборота, со знаком Dir invert.
     int32_t pos_bus() const;
     // step_age — доля периода от последнего фронта STEP до замера (смысл есть при step_delta ≠ 0).
     void fast_begin(uint16_t adc_ia, uint16_t adc_ib, uint16_t adc_vbus, int32_t step_delta, float step_age = 0.0f);

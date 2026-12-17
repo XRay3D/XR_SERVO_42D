@@ -39,6 +39,7 @@ uint32_t s_gen_saved; // поколение, совпадающее с соде�
 std::array<uint16_t, P_COUNT> s_boot_par; // значения на момент старта
 
 bool     s_en_prev;
+bool     s_bus_want; // XRbus: прошлое «вход EN и бит ENA» — по подъёму сбрасываются аварии
 // Команда Tune: 0 — нет; 1 — идёт измерение инерции (4 — повтор с большим током); 2 — его итог записан, следующим проходом
 // запросить измерение фиксирующего момента (уже с новыми коэффициентами контура); 3 — оно идёт.
 uint8_t  s_tune;
@@ -340,7 +341,14 @@ void outputs()
     case 2:  active = g_ctl.in_pos; break;                                    // в позиции
     default: active = g_ctl.faults != 0; break;                               // авария
     }
-    hal::alarm_pin(active == (g_par[P_OUT_POL] == 0));
+    if (xrbus::bus_mode()) {
+        // XRbus: выход — общая линия J3.3 (открытый сток). Своя авария держит её в «0» — остальные
+        // узлы через 1 мс уходят в аварию LINE, мост останавливает все оси. Авария LINE линию не
+        // держит: иначе узлы удерживали бы друг друга. Out func и Out pol здесь не действуют.
+        hal::alarm_pin((g_ctl.faults & ~ctl::flt::LINE) == 0);
+    } else {
+        hal::alarm_pin(active == (g_par[P_OUT_POL] == 0));
+    }
 
     // Светодиод: горит — мотор включён; частое мигание — авария; редкое — отключён.
     const uint32_t t = hal::millis();
@@ -355,7 +363,7 @@ uint16_t init()
     s_job    = Job::none;
     s_hold   = false;
     s_last   = Last::ok;
-    s_en_prev = false;
+    s_en_prev = s_bus_want = false;
     s_t_slow  = 0;
 
     g_status.params_valid = storage::load_params();
@@ -409,18 +417,27 @@ void poll()
             const auto was = static_cast<int>(hal::hsi_trim(0));
             bus.clock_applied(static_cast<int>(hal::hsi_trim(trim)) - was);
         }
-        en             = en_in && bus.ena();
-        bool far       = false;
+        const bool line_low = hal::line_low();
+        bus.line_poll(g_ctl.bus_now, line_low);
+        const bool want = en_in && bus.ena();
+        // Подъём ENA сбрасывает аварии — и тогда, когда включиться пока нельзя: своя авария держит
+        // общую линию, и без сброса её не отпустить.
+        if (want && !s_bus_want)
+            g_ctl.req_clear.fetch_or(ctl::flt::ALL);
+        s_bus_want = want;
+        en         = want;
+        bool far   = false;
         if (en && !g_ctl.drive_on()) {
             const auto d = static_cast<int32_t>(static_cast<uint32_t>(bus.target()) - static_cast<uint32_t>(bus.position()));
             far          = d > xrbus::ALIGN_TOL || d < -xrbus::ALIGN_TOL;
-            en           = !far;
+            // Общая линия в «0» (авария на другом узле или мост держит) — не включаться.
+            en = !far && !line_low;
         }
         bus.set_app_bits(static_cast<uint8_t>((en_in ? xrbus::st::EN : 0u) | (far ? xrbus::st::ALIGN : 0u)));
         bus.poll();
+    } else if (en && !s_en_prev && g_par[P_EN_CLR]) {
+        g_ctl.req_clear.fetch_or(ctl::flt::ALL); // включение по EN сбрасывает аварию
     }
-    if (en && !s_en_prev && (g_par[P_EN_CLR] || xrbus::bus_mode()))
-        g_ctl.req_clear.fetch_or(ctl::flt::ALL); // включение по EN (по шине — бит ENA) сбрасывает аварию
     s_en_prev        = en;
     g_status.enabled = en_in;
     g_ctl.req_enable = en && !s_hold;

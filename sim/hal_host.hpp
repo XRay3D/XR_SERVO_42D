@@ -10,6 +10,7 @@ extern uint32_t millis;
 extern unsigned keys;
 extern bool     en_pin;      // уровень вывода nEN
 extern bool     led, alarm;
+extern bool     line_ext;    // общая линия J3.3 в «0» снаружи (другой привод или мост)
 extern float    temp_c;
 extern bool     service;
 extern bool     wdt_reset;

@@ -282,6 +282,12 @@ void uart_init(uint32_t baud, unsigned)
     AFIO->EXTI_CFG[2] &= ~(0xFu << 8);
     EXTI->FT_CFG |= 1u << PA_RX;
     EXTI->RT_CFG &= ~(1u << PA_RX);
+    // EXTI12 ← PA12, спад общей линии J3.3 (событие щупа или концевика) — включён всегда.
+    AFIO->EXTI_CFG[3] &= ~(0xFu << 0);
+    EXTI->FT_CFG |= 1u << PA_ALARM;
+    EXTI->RT_CFG &= ~(1u << PA_ALARM);
+    EXTI->PEND = 1u << PA_ALARM;
+    EXTI->IMASK |= 1u << PA_ALARM;
 
     NVIC_SetPriority(USART1_IRQn, PRIO_BUS);
     NVIC_SetPriority(EXTI15_10_IRQn, PRIO_EXTI);
@@ -299,12 +305,26 @@ void stepdir_init() {}
 
 } // namespace board
 
-// Начало кадра: спад старт-бита первого байта после тишины. Единственный обработчик выше
-// быстрого контура — только засечка, остальное в TIM5.
+// Начало кадра: спад старт-бита первого байта после тишины; спад общей линии J3.3. Единственный
+// обработчик выше быстрого контура — только засечки, остальное в TIM5 и в быстром контуре.
 extern "C" void EXTI15_10_IRQHandler()
 {
     using namespace board;
-    s_t0_cnt    = static_cast<uint16_t>(TIM5->CNT);
+    const auto     cnt  = static_cast<uint16_t>(TIM5->CNT);
+    const uint32_t pend = EXTI->PEND & EXTI->IMASK;
+    const uint32_t e    = s_ext;
+    const uint32_t t    = e + static_cast<uint32_t>(static_cast<int16_t>(static_cast<uint16_t>(cnt - static_cast<uint16_t>(e))));
+    if (pend & (1u << PA_RX))
+        xrbus::g_xrbus.frame_edge(t); // начало кадра — точка отсчёта времени защёлки
+    if (pend & (1u << PA_ALARM)) {
+        EXTI->PEND = 1u << PA_ALARM;
+        // Спад от своего выхода (своя авария держит линию) — не событие.
+        if (GPIOA->POD & (1u << PA_ALARM))
+            xrbus::g_xrbus.line_fall(t);
+    }
+    if (!(pend & (1u << PA_RX)))
+        return;
+    s_t0_cnt    = cnt;
     s_start     = widx();
     EXTI->IMASK = EXTI->IMASK & ~(1u << PA_RX);
     EXTI->PEND  = 1u << PA_RX;
