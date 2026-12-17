@@ -29,7 +29,10 @@ namespace board {
 namespace {
 
 constexpr uint32_t TICK_US    = xrbus::TICK_HZ / 1'000'000;
-constexpr uint32_t DE_LEAD    = 1 * TICK_US; // DE поднимается раньше старта передачи
+// DE поднимается раньше старта передачи не меньше чем на 2 бита: неуправляемая линия у мастера
+// без fail-safe (ADM485) читается как «0», и короткий покой перед стартовым битом он не видит —
+// сбивался на первом байте ответа (17.12.2026, 115200: DE за 1 мкс давал 1,3 % потерь).
+constexpr uint32_t DE_LEAD_MIN = 1 * TICK_US;
 // Проверки — с запасом в полбайта после расчётного конца байта: DMA считает байт только после
 // стоп-бита. Если байты всё же запаздывают — повтор через полбайта, не больше RETRY_MAX раз.
 // (Повторы через 1 мкс по 20 раз шли почти всегда и пачкой прерываний над быстрым контуром
@@ -59,6 +62,7 @@ constinit uint32_t       s_de_bit   = 1u << PD_RS485_DE;
 constinit uint16_t       s_ctrl3_tx = CTRL3_TX;
 
 uint32_t s_baud    = xrbus::BAUD;
+uint32_t s_de_lead = DE_LEAD_MIN; // подъём DE до старта ответа, тики TIM5 (uart_init)
 uint32_t s_tick_byte = 160; // тиков TIM5 на байт линии (10 бит)
 
 constexpr unsigned RX_SIZE = 256; // кольцо DMA; кадр Modbus не длиннее
@@ -164,7 +168,7 @@ void disarm_reply();
 bool arm_reply()
 {
     const uint32_t now = now32();
-    if (static_cast<int32_t>(s_reply_at - DE_LEAD - now) < static_cast<int32_t>(ARM_MIN)) {
+    if (static_cast<int32_t>(s_reply_at - s_de_lead - now) < static_cast<int32_t>(ARM_MIN)) {
         s_reply_ok = false;
         return false;
     }
@@ -174,12 +178,12 @@ bool arm_reply()
     DMA_CH2->MADDR = reinterpret_cast<uint32_t>(s_reply_ptr);
     DMA_CH2->TXNUM = xrbus::REPLY_LEN;
     DMA_CH2->CHCFG = DMA_TX_CFG | DMA_CHCFG1_CHEN; // запроса ещё нет: DMATXEN выключен
-    TIM5->CCDAT2 = static_cast<uint16_t>(s_reply_at - DE_LEAD);
+    TIM5->CCDAT2 = static_cast<uint16_t>(s_reply_at - s_de_lead);
     TIM5->CCDAT3 = static_cast<uint16_t>(s_reply_at);
     TIM5->CCDAT4 = static_cast<uint16_t>(reply_end());
     TIM5->STS    = ~(TIM_STS_CC2ITF | TIM_STS_CC3ITF | TIM_STS_CC4ITF);
     TIM5->DINTEN |= TRIG_DEN;
-    if (static_cast<int32_t>(s_reply_at - DE_LEAD - now32()) <= 0 && !(GPIOD->POD & s_de_bit)) {
+    if (static_cast<int32_t>(s_reply_at - s_de_lead - now32()) <= 0 && !(GPIOD->POD & s_de_bit)) {
         disarm_reply(); // подъём DE прошёл до взвода
         s_reply_ok = false;
         return false;
@@ -234,6 +238,7 @@ void uart_init(uint32_t baud, unsigned)
 {
     s_baud    = baud;
     s_tick_byte = xrbus::TICK_HZ / (baud / 10);
+    s_de_lead   = std::max(DE_LEAD_MIN, s_tick_byte / 5); // 2 бита
     RCC->AHBPCLKEN |= RCC_AHBPCLKEN_DMAEN;
     RCC->APB2PCLKEN |= RCC_APB2PCLKEN_USART1EN;
     RCC->APB1PCLKEN |= RCC_APB1PCLKEN_TIM5EN;

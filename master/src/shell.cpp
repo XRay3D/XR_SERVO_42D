@@ -1,0 +1,316 @@
+#include "shell.hpp"
+#include "board.hpp"
+#include "bus.hpp"
+#include "cdc.hpp"
+#include <array>
+#include <cstdlib>
+#include <cstring>
+
+namespace shell {
+
+namespace {
+
+constexpr const char *HELP =
+    "XRbus test master\r\n"
+    "  cfg <n> <period_us> [baud]   axes in frame, cycle, line speed (stopped only)\r\n"
+    "  run | stop                   start/stop the cycle (stop disables nodes first)\r\n"
+    "  ena <mask>                   enable nodes: bit k = node k+1\r\n"
+    "  move <node> <steps> <v> <a>  relative move, steps/s, steps/s^2\r\n"
+    "  jog <node> <v> <a>           constant speed (v = 0: stop)\r\n"
+    "  halt [node]                  decelerate (all nodes without argument)\r\n"
+    "  rd|ri <node> <addr>          mailbox: read holding / input register\r\n"
+    "  wr <node> <addr> <val>       mailbox: write holding register\r\n"
+    "  stat                         statistics since last stat\r\n"
+    "  pos                          node state\r\n"
+    "  mon <div>                    sample every div cycles (0: off)\r\n"
+    "  hold 0|1                     drive the line (idle 1) outside reply windows\r\n"
+    "  skip <k>                     do not send the next k frames\r\n"
+    "  dump [miss]                  raw bytes of the next cycle with a miss or junk (miss: misses only)\r\n"
+    "  info | echo 0|1 | help\r\n";
+
+std::array<char, 128> s_line{};
+unsigned s_len  = 0;
+bool     s_echo = false;
+bool     s_mbx_wait = false;
+uint8_t  s_mbx_node = 0;
+uint16_t s_mbx_addr = 0;
+
+// Число в 1/256 шага → «-12.34».
+const char *steps(int32_t v, char *buf)
+{
+    const bool     neg  = v < 0;
+    const uint32_t a    = neg ? 0u - static_cast<uint32_t>(v) : static_cast<uint32_t>(v);
+    const uint32_t frac = ((a & 0xFFu) * 100u + 128u) >> 8;
+    const uint32_t ip   = (a >> 8) + (frac >= 100 ? 1 : 0);
+    cdc::format(buf, 20, "%s%lu.%02lu", neg ? "-" : "", static_cast<unsigned long>(ip),
+                  static_cast<unsigned long>(frac % 100));
+    return buf;
+}
+
+// Наносекунды → «+1.234» мкс.
+const char *us(int32_t ns, char *buf)
+{
+    const bool     neg = ns < 0;
+    const uint32_t a   = neg ? 0u - static_cast<uint32_t>(ns) : static_cast<uint32_t>(ns);
+    cdc::format(buf, 20, "%c%lu.%03lu", neg ? '-' : '+', static_cast<unsigned long>(a / 1000),
+                  static_cast<unsigned long>(a % 1000));
+    return buf;
+}
+
+bool num(const char *s, long &v)
+{
+    if (s == nullptr)
+        return false;
+    char *end = nullptr;
+    v         = std::strtol(s, &end, 0);
+    return end != s && *end == '\0';
+}
+
+// Дробное число без порядка («-12.5»). strtod из newlib берёт память из кучи — её нет.
+bool real(const char *s, double &v)
+{
+    if (s == nullptr)
+        return false;
+    const bool neg = *s == '-';
+    if (*s == '-' || *s == '+')
+        s++;
+    double   r = 0.0, scale = 1.0;
+    bool     frac = false;
+    unsigned digits = 0;
+    for (; *s != '\0'; s++) {
+        if (*s == '.' && !frac) {
+            frac = true;
+        } else if (*s >= '0' && *s <= '9') {
+            r = r * 10.0 + (*s - '0');
+            if (frac)
+                scale *= 10.0;
+            digits++;
+        } else {
+            return false;
+        }
+    }
+    v = (neg ? -r : r) / scale;
+    return digits > 0;
+}
+
+void ok() { cdc::write("OK\r\n"); }
+void err(const char *why) { cdc::printf("ERR %s\r\n", why); }
+
+void cmd_stat()
+{
+    const bus::Stat s = bus::stat(true);
+    char a[20], b[20], c[20];
+    cdc::printf("STAT cycles=%lu late=%lu skip=%lu junk=%lu ovr=%lu ferr=%lu brk=%lu work=%luus start=%s..%sus\r\n",
+                static_cast<unsigned long>(s.cycles), static_cast<unsigned long>(s.late),
+                static_cast<unsigned long>(s.skipped),
+                static_cast<unsigned long>(s.junk), static_cast<unsigned long>(s.overrun),
+                static_cast<unsigned long>(s.ferr), static_cast<unsigned long>(s.brk),
+                static_cast<unsigned long>(s.work_max / (board::CPU_HZ / 1'000'000)), us(s.start_min, a),
+                us(s.start_max, b));
+    for (unsigned k = 1; k <= bus::n(); k++) {
+        const bus::NodeStat &ns = s.node[k - 1];
+        const int32_t avg = ns.ok ? static_cast<int32_t>(ns.off_sum / static_cast<int64_t>(ns.ok)) : 0;
+        cdc::printf("N%u ok=%lu miss=%lu off=%s..", k, static_cast<unsigned long>(ns.ok),
+                    static_cast<unsigned long>(ns.missed), us(ns.off_min, a));
+        cdc::printf("%s avg=%sus ferr=%s\r\n", us(ns.off_max, b), us(avg, c), steps(ns.ferr_max, a));
+    }
+}
+
+void cmd_pos()
+{
+    char a[20], b[20];
+    const uint8_t ena = bus::ena();
+    for (unsigned k = 1; k <= bus::n(); k++) {
+        const bus::Node nd = bus::node(k);
+        const motion::Axis *ax = bus::axis(k);
+        cdc::printf("N%u %s st=0x%02X ena=%u tgt=%s pos=%s v=%ld\r\n", k, nd.seen ? "up" : "--", nd.status,
+                    (ena >> (k - 1)) & 1u, steps(nd.target, a), steps(nd.pos, b), static_cast<long>(ax->vel()));
+    }
+}
+
+void exec(char *line)
+{
+    std::array<char *, 6> arg{};
+    unsigned argc = 0;
+    // Слова через пробелы (strtok из newlib берёт память из кучи).
+    for (char *p = line; *p != '\0' && argc < arg.size();) {
+        while (*p == ' ' || *p == '\t')
+            *p++ = '\0';
+        if (*p == '\0')
+            break;
+        arg[argc++] = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t')
+            p++;
+    }
+    if (argc == 0)
+        return;
+    const char *c = arg[0];
+    long a1 = 0, a2 = 0, a3 = 0;
+    double d1 = 0, d2 = 0, d3 = 0;
+
+    if (!std::strcmp(c, "help")) {
+        cdc::write(HELP);
+    } else if (!std::strcmp(c, "info")) {
+        cdc::printf("INFO n=%u period=%luus baud=%lu run=%u ena=0x%02X hold=%u\r\n", bus::n(),
+                    static_cast<unsigned long>(bus::period_us()), static_cast<unsigned long>(bus::baud()),
+                    bus::running() ? 1u : 0u, bus::ena(), bus::hold() ? 1u : 0u);
+    } else if (!std::strcmp(c, "echo") && num(arg[1], a1)) {
+        s_echo = a1 != 0;
+        ok();
+    } else if (!std::strcmp(c, "cfg") && num(arg[1], a1) && num(arg[2], a2)) {
+        if (argc > 3 && !num(arg[3], a3))
+            return err("args");
+        const auto baud = argc > 3 ? static_cast<uint32_t>(a3) : bus::baud();
+        if (bus::running())
+            return err("running");
+        if (a1 < 1 || a2 < 1 || !bus::config(static_cast<unsigned>(a1), static_cast<uint32_t>(a2), baud))
+            return err("range");
+        ok();
+    } else if (!std::strcmp(c, "run")) {
+        bus::start();
+        ok();
+    } else if (!std::strcmp(c, "stop")) {
+        bus::stop();
+        ok();
+    } else if (!std::strcmp(c, "ena") && num(arg[1], a1)) {
+        if (!bus::running())
+            return err("stopped");
+        bus::set_ena(static_cast<uint8_t>(a1));
+        ok();
+    } else if (!std::strcmp(c, "move") && num(arg[1], a1) && real(arg[2], d1) && real(arg[3], d2) &&
+               real(arg[4], d3)) {
+        motion::Axis *ax = bus::axis(static_cast<unsigned>(a1));
+        if (ax == nullptr || a1 > static_cast<long>(bus::n()) || d2 <= 0 || d3 <= 0)
+            return err("range");
+        {
+            bus::Lock l;
+            ax->move(d1, d2, d3);
+        }
+        ok();
+    } else if (!std::strcmp(c, "jog") && num(arg[1], a1) && real(arg[2], d1) && real(arg[3], d2)) {
+        motion::Axis *ax = bus::axis(static_cast<unsigned>(a1));
+        if (ax == nullptr || a1 > static_cast<long>(bus::n()) || d2 <= 0)
+            return err("range");
+        {
+            bus::Lock l;
+            ax->jog(d1, d2);
+        }
+        ok();
+    } else if (!std::strcmp(c, "halt")) {
+        bus::Lock l;
+        for (unsigned k = 1; k <= bus::n(); k++)
+            if (argc < 2 || (num(arg[1], a1) && a1 == static_cast<long>(k)))
+                bus::axis(k)->halt();
+        ok();
+    } else if ((!std::strcmp(c, "rd") || !std::strcmp(c, "ri")) && num(arg[1], a1) && num(arg[2], a2)) {
+        const uint8_t op = c[1] == 'd' ? xrbus::mbx_read_holding : xrbus::mbx_read_input;
+        if (!bus::mbx_request(static_cast<uint8_t>(a1), op, static_cast<uint16_t>(a2), 0))
+            return err("mbx");
+        s_mbx_wait = true;
+        s_mbx_node = static_cast<uint8_t>(a1);
+        s_mbx_addr = static_cast<uint16_t>(a2);
+    } else if (!std::strcmp(c, "wr") && num(arg[1], a1) && num(arg[2], a2) && num(arg[3], a3)) {
+        if (!bus::mbx_request(static_cast<uint8_t>(a1), xrbus::mbx_write_holding, static_cast<uint16_t>(a2),
+                              static_cast<uint16_t>(a3)))
+            return err("mbx");
+        s_mbx_wait = true;
+        s_mbx_node = static_cast<uint8_t>(a1);
+        s_mbx_addr = static_cast<uint16_t>(a2);
+    } else if (!std::strcmp(c, "stat")) {
+        cmd_stat();
+    } else if (!std::strcmp(c, "pos")) {
+        cmd_pos();
+    } else if (!std::strcmp(c, "hold") && num(arg[1], a1)) {
+        bus::set_hold(a1 != 0);
+        ok();
+    } else if (!std::strcmp(c, "skip") && num(arg[1], a1) && a1 >= 0 && a1 <= 100) {
+        bus::skip(static_cast<unsigned>(a1));
+        ok();
+    } else if (!std::strcmp(c, "dump")) {
+        bus::dump_arm(arg[1] && !std::strcmp(arg[1], "miss"));
+        ok();
+    } else if (!std::strcmp(c, "mon") && num(arg[1], a1)) {
+        bus::set_monitor(a1 > 0 ? static_cast<uint32_t>(a1) : 0u);
+        ok();
+    } else {
+        err("command");
+    }
+}
+
+void poll_mbx()
+{
+    if (!s_mbx_wait)
+        return;
+    const bus::MbxState st = bus::mbx_state();
+    if (st == bus::MbxState::busy)
+        return;
+    switch (st) {
+    case bus::MbxState::done:
+        cdc::printf("MBX %u %u = %u\r\n", s_mbx_node, s_mbx_addr, bus::mbx_result());
+        break;
+    case bus::MbxState::error:
+        cdc::printf("MBX %u %u ERR %u\r\n", s_mbx_node, s_mbx_addr, bus::mbx_result());
+        break;
+    default:
+        cdc::printf("MBX %u %u TIMEOUT\r\n", s_mbx_node, s_mbx_addr);
+        break;
+    }
+    bus::mbx_ack();
+    s_mbx_wait = false;
+}
+
+void poll_dump()
+{
+    bus::Dump d;
+    if (!bus::dump_take(d))
+        return;
+    char a[20];
+    cdc::printf("DUMP cycle=%lu bytes=%u\r\n", static_cast<unsigned long>(d.cycle), d.cnt);
+    for (unsigned k = 0; k < d.cnt; k++)
+        cdc::printf("  %2u %02X %sus\r\n", k, d.b[k], us(d.t_ns[k], a));
+    cdc::write("DUMP end\r\n");
+}
+
+void poll_monitor()
+{
+    bus::Sample s;
+    while (cdc::tx_free() > 200 && bus::pop_sample(s)) {
+        char buf[200];
+        int  n = cdc::format(buf, sizeof buf, "M %lu", static_cast<unsigned long>(s.cycle));
+        for (unsigned i = 0; i < s.n && n < static_cast<int>(sizeof buf) - 32; i++)
+            n += cdc::format(buf + n, sizeof buf - static_cast<size_t>(n), " %ld %ld %02X",
+                               static_cast<long>(s.target[i]), static_cast<long>(s.pos[i]), s.status[i]);
+        cdc::printf("%s\r\n", buf);
+    }
+}
+
+} // namespace
+
+void poll()
+{
+    for (int ch; (ch = cdc::getc()) >= 0;) {
+        if (s_echo) {
+            const char e = static_cast<char>(ch);
+            cdc::write({ &e, 1 });
+        }
+        if (ch == '\r' || ch == '\n') {
+            if (s_echo && ch == '\r')
+                cdc::write("\n");
+            s_line[s_len] = '\0';
+            if (s_len > 0)
+                exec(s_line.data());
+            s_len = 0;
+        } else if (s_len + 1 < s_line.size()) {
+            s_line[s_len++] = static_cast<char>(ch);
+        }
+    }
+    poll_mbx();
+    poll_dump();
+    poll_monitor();
+    if (const uint8_t d = bus::take_dropped(); d != 0)
+        for (unsigned k = 1; k <= bus::n(); k++)
+            if (d & (1u << (k - 1)))
+                cdc::printf("DROP %u st=0x%02X\r\n", k, bus::node(k).status);
+}
+
+} // namespace shell

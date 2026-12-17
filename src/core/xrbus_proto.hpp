@@ -11,16 +11,19 @@ namespace xrbus {
 
 inline constexpr uint32_t BAUD       = 2'000'000;
 inline constexpr uint32_t BYTE_NS    = 5'000; // 10 бит при 2 Мбит/с
-inline constexpr uint8_t  SYNC       = 0xA5;
+inline constexpr uint8_t  SYNC       = 0xA6; // формат «положение + скорость» (0xA5 — прежний, без скорости)
 inline constexpr unsigned MAX_AXES   = 8;
 inline constexpr unsigned HDR_LEN    = 8;  // SYNC, HDR, ENA, MBX, MBX_ADDR, MBX_VAL
+inline constexpr unsigned AXIS_LEN   = 6;  // на ось: TARGET int32 + VEL int16
+// VEL — наклон задания на конце цикла: 1/VEL_SCALE шага за цикл.
+inline constexpr int32_t  VEL_SCALE  = 16;
 inline constexpr unsigned REPLY_LEN  = 9;  // STATUS, POS, MBX_VAL, CRC
 // Тишина между концом кадра мастера и первым ответом: узел за это время проверяет CRC кадра
 // (≈ 6 мкс на 64 МГц для 8 осей) и ставит окно ответа.
 inline constexpr unsigned GAP_BYTES  = 3;
 inline constexpr unsigned SLOT_BYTES = 10; // окно узла: ответ и байт тишины
 
-constexpr unsigned frame_len(unsigned n) { return HDR_LEN + 4 * n + 2; }
+constexpr unsigned frame_len(unsigned n) { return HDR_LEN + AXIS_LEN * n + 2; }
 inline constexpr unsigned MAX_FRAME = frame_len(MAX_AXES);
 
 // Начало окна узла node (1…n) от начала кадра мастера, в байтах линии.
@@ -46,7 +49,8 @@ struct Cycle {
     uint8_t                       seq = 0; // номер кадра, 4 бита
     uint8_t                       ena = 0; // бит k — включить узел k + 1
     Mailbox                       mbx;
-    std::array<int32_t, MAX_AXES> target{}; // 1/256 шага
+    std::array<int32_t, MAX_AXES> target{}; // положение на конце цикла, 1/256 шага
+    std::array<int16_t, MAX_AXES> vel{};    // наклон на конце цикла, 1/VEL_SCALE шага за цикл
 };
 
 // Биты STATUS ответа.
@@ -129,9 +133,11 @@ constexpr unsigned encode_cycle(const Cycle &c, std::span<uint8_t, MAX_FRAME> ou
     out[3] = static_cast<uint8_t>((c.mbx.node & 0x0Fu) | (c.mbx.op & 3u) << 4 | (c.mbx.flag ? 0x40u : 0u));
     put16(out, 4, c.mbx.addr);
     put16(out, 6, c.mbx.val);
-    for (unsigned k = 0; k < n; k++)
-        put32(out, HDR_LEN + 4 * k, static_cast<uint32_t>(c.target[k]));
-    const unsigned body = HDR_LEN + 4 * n;
+    for (unsigned k = 0; k < n; k++) {
+        put32(out, HDR_LEN + AXIS_LEN * k, static_cast<uint32_t>(c.target[k]));
+        put16(out, HDR_LEN + AXIS_LEN * k + 4, static_cast<uint16_t>(c.vel[k]));
+    }
+    const unsigned body = HDR_LEN + AXIS_LEN * n;
     put16(out, body, crc16_modbus(std::span<const uint8_t>(out).first(body)));
     return body + 2;
 }
@@ -151,8 +157,10 @@ constexpr bool decode_cycle(std::span<const uint8_t> in, Cycle &c)
     c.mbx.flag   = (in[3] & 0x40u) != 0;
     c.mbx.addr   = get16(in, 4);
     c.mbx.val    = get16(in, 6);
-    for (unsigned k = 0; k < c.n; k++)
-        c.target[k] = static_cast<int32_t>(get32(in, HDR_LEN + 4 * k));
+    for (unsigned k = 0; k < c.n; k++) {
+        c.target[k] = static_cast<int32_t>(get32(in, HDR_LEN + AXIS_LEN * k));
+        c.vel[k]    = static_cast<int16_t>(get16(in, HDR_LEN + AXIS_LEN * k + 4));
+    }
     return true;
 }
 
@@ -188,6 +196,8 @@ constexpr bool round_trip()
     c.target[0] = -1;
     c.target[1] = 0x12345678;
     c.target[2] = -2'000'000'000;
+    c.vel[0]    = -32768;
+    c.vel[2]    = 1234;
     std::array<uint8_t, MAX_FRAME> buf{};
     const unsigned len = encode_cycle(c, buf);
     Cycle d;
@@ -203,13 +213,14 @@ constexpr bool round_trip()
     Reply wrong;
     return d.n == 3 && d.seq == 9 && d.ena == 0b101 && d.mbx.node == 2 && d.mbx.op == mbx_write_holding &&
            d.mbx.flag && d.mbx.addr == 0x0100 && d.mbx.val == 1234 && d.target[0] == -1 &&
-           d.target[1] == 0x12345678 && d.target[2] == -2'000'000'000 && decode_reply(2, rb, r) &&
+           d.target[1] == 0x12345678 && d.target[2] == -2'000'000'000 && d.vel[0] == -32768 && d.vel[1] == 0 &&
+           d.vel[2] == 1234 && decode_reply(2, rb, r) &&
            r.status == (st::OP | st::MBX) && r.pos == -123456 && r.mbx_val == 77 &&
            !decode_reply(3, rb, wrong); // ответ из чужого окна не сходится
 }
 static_assert(round_trip());
-static_assert(cycle_bytes(4) * BYTE_NS == 345'000, "doc/xrbus.md: 4 оси — 345 мкс");
-static_assert(cycle_bytes(8) * BYTE_NS == 625'000, "doc/xrbus.md: 8 осей — 625 мкс");
+static_assert(cycle_bytes(4) * BYTE_NS == 385'000, "doc/xrbus.md: 4 оси — 385 мкс");
+static_assert(cycle_bytes(8) * BYTE_NS == 705'000, "doc/xrbus.md: 8 осей — 705 мкс");
 } // namespace selftest
 
 } // namespace xrbus

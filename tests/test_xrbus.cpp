@@ -26,6 +26,12 @@ std::array<uint8_t, MAX_FRAME> frame(const Cycle &c, unsigned &len)
     return buf;
 }
 
+// Наклон для поля VEL: скорость v (шаг/с) на цикле T → 1/VEL_SCALE шага за цикл.
+int16_t vel_field(double v, double T)
+{
+    return static_cast<int16_t>(std::clamp<long long>(std::llround(v * T * VEL_SCALE), -32768, 32767));
+}
+
 // ------------------------------------------------------------------ узел без мотора
 
 void test_slave_clock()
@@ -57,6 +63,7 @@ void test_slave_clock()
             const double t0 = k_next * T_CYC + jit(rng);
             c.seq       = static_cast<uint8_t>(k_next);
             c.target[1] = static_cast<int32_t>(std::llround(v * (k_next + 1) * T_CYC)); // к началу следующего кадра
+            c.vel[1]    = vel_field(v / 256.0, T_CYC);
             unsigned len;
             auto     buf = frame(c, len);
             const bool drop = k_next == 150 || k_next == 151; // два кадра пропали
@@ -103,6 +110,89 @@ void test_slave_clock()
     CHECK(s.lost(loc(t_last + 4.0 * T_CYC)));
     s.tick_ms(loc(t_last + 20e-3));
     CHECK(!s.active() && !s.ena());
+}
+
+// Ход по кривой x(t) (шаги, скорость — xv): кадры PV раз в T, узел опрашивается каждые 40 мкс.
+// Ошибка узла — против x(t) (задание кадра k достигается к (k + 1)·T, то есть узел идёт по x(t)),
+// ошибка прямой — та же кривая, достроенная по прямой между точками кадров.
+struct CurveRes {
+    double  node = 0, lin = 0;            // наибольшая ошибка, шаги
+    int32_t dmin = INT32_MAX, dmax = INT32_MIN; // приращение узла за период, 1/256 шага
+};
+template <class X, class V>
+CurveRes run_curve(double T, double dur, X x, V xv, long drop = -1, double from = 0.0)
+{
+    Slave s;
+    s.config(1);
+    Cycle c;
+    c.n   = 1;
+    c.ena = 1;
+    const auto loc = [](double t) { return static_cast<uint32_t>(static_cast<uint64_t>(t * TICK_HZ)); };
+    const double dt = 40e-6, t_rx = frame_len(1) * BYTE_NS * 1e-9;
+    CurveRes res;
+    long     k = 0;
+    double   start = 0;  // задание первого кадра, шаги
+    int64_t  out   = 0;  // сумма приращений, 1/256 шага
+    for (long i = 0; i * dt < dur; i++) {
+        const double t = i * dt;
+        while (k * T + t_rx <= t) {
+            const double te = (k + 1) * T; // конец цикла кадра k
+            c.seq       = static_cast<uint8_t>(k);
+            c.target[0] = static_cast<int32_t>(std::llround(x(te) * 256.0));
+            c.vel[0]    = vel_field(xv(te), T);
+            if (k == 0)
+                start = c.target[0] / 256.0;
+            if (k != drop) {
+                unsigned len;
+                auto     buf = frame(c, len);
+                CHECK(s.on_frame(std::span<const uint8_t>(buf).first(len), loc(k * T)));
+            }
+            k++;
+        }
+        const int32_t d = s.advance(loc(t));
+        out += d;
+        if (t < std::max(from, 5 * T))
+            continue; // период цикла ещё не измерен
+        res.dmin = std::min(res.dmin, d);
+        res.dmax = std::max(res.dmax, d);
+        res.node = std::max(res.node, std::fabs(start + static_cast<double>(out) / 256.0 - x(t)));
+        const double k0 = std::floor(t / T), f = t / T - k0;
+        res.lin = std::max(res.lin, std::fabs(x(k0 * T) + (x((k0 + 1) * T) - x(k0 * T)) * f - x(t)));
+    }
+    return res;
+}
+
+void test_slave_curve()
+{
+    section("узел: кривая Эрмита по положению и скорости");
+    params::set_defaults();
+    // Окружность R 1 мм при 1600 шагах/мм, 1000 мм/мин — координата X.
+    const double R = 1600.0, w = (1000.0 / 60.0) / 1.0;
+    const auto   x  = [&](double t) { return R * std::cos(w * t); };
+    const auto   xv = [&](double t) { return -R * w * std::sin(w * t); };
+    for (const double T : { 1e-3, 4e-3 }) {
+        const CurveRes r = run_curve(T, 0.5, x, xv);
+        std::printf("  окружность R 1 мм, 1000 мм/мин, цикл %.0f мкс: ошибка узла %.4f шага, по прямой %.4f шага\n",
+                    T * 1e6, r.node, r.lin);
+        CHECK(r.node < 0.02);
+        CHECK(r.node < r.lin / 3.0);
+    }
+    // Разгон с постоянным ускорением — кубическая кривая его повторяет.
+    const double a  = 100.0 * 3200.0; // шаг/с²
+    const auto   xa = [&](double t) { return 0.5 * a * t * t; };
+    const auto   va = [&](double t) { return a * t; };
+    const CurveRes ra = run_curve(1e-3, 0.3, xa, va);
+    std::printf("  разгон 100 об/с²: ошибка узла %.4f шага, по прямой %.4f шага\n", ra.node, ra.lin);
+    CHECK(ra.node < 0.02);
+    // Постоянная скорость, один кадр пропал: узел проходит его по касательной, без рывка.
+    const double v  = 5.0 * 3200.0;
+    const auto   xc = [&](double t) { return v * t; };
+    const auto   vc = [&](double) { return v; };
+    const CurveRes rc = run_curve(1e-3, 0.3, xc, vc, 150, 0.05);
+    std::printf("  ход 5 об/с, пропал кадр: приращение за период %d…%d (1/256 шага), ошибка %.4f шага\n",
+                rc.dmin, rc.dmax, rc.node);
+    CHECK(rc.dmax - rc.dmin <= 2);
+    CHECK(rc.node < 0.02);
 }
 
 void test_slave_frames()
@@ -178,6 +268,7 @@ struct Bench {
     double   t = 0;      // время модели
     bool     send = true;
     int64_t  target = 0; // задание мастера, 1/256 шага
+    double   vel    = 0; // скорость задания на конце цикла, шаг/с
     Reply    last{};
 
     void tick()
@@ -188,6 +279,7 @@ struct Bench {
             if (send) {
                 c.seq       = static_cast<uint8_t>(k);
                 c.target[0] = static_cast<int32_t>(target);
+                c.vel[0]    = vel_field(vel, T_CYC);
                 unsigned len;
                 auto     buf = frame(c, len);
                 const uint32_t t0 = rig.bus_time(k * T_CYC - t);
@@ -257,6 +349,7 @@ void test_app()
         vel = std::min({ vel + acc * T_CYC, vmax, std::sqrt(2.0 * acc * std::max(left, 0.0)) });
         pos = std::min(pos + vel * T_CYC, steps);
         b.target = base + std::llround(pos * 256.0);
+        b.vel    = pos < steps ? vel : 0.0;
         for (int n = 0; n < 25; n++) {
             b.tick();
             // Задание мастера отстаёт на цикл; ошибка — от задания на момент t − T.
@@ -312,6 +405,8 @@ void test_app()
         for (long i = 0; i <= n; i++) {
             const double x = 0.5 - 0.5 * std::cos(std::numbers::pi * static_cast<double>(i) / static_cast<double>(n));
             b.target       = q0 + std::llround(spr * 256.0 * x);
+            b.vel          = spr * 0.5 * std::numbers::pi / (static_cast<double>(n) * T_CYC) *
+                    std::sin(std::numbers::pi * static_cast<double>(i) / static_cast<double>(n));
             for (int k = 0; k < 25; k++)
                 b.tick();
         }
@@ -360,7 +455,8 @@ void test_hsi_trim(double step)
         uint32_t       at  = 0;
         const uint32_t t0  = 1000;
         const bool     ok  = g_xrbus.reply_slot(static_cast<uint8_t>(1u | (b.k & 0x0Fu) << 4), t0, at);
-        const double   exp = 17.0 * (TICK_HZ / (params::baud() / 10)) * b.rig.clock_ratio();
+        const double   exp = static_cast<double>(reply_offset_bytes(1, 1)) * (TICK_HZ / (params::baud() / 10)) *
+                           b.rig.clock_ratio();
         return ok ? static_cast<double>(at - t0) - exp : 1e9;
     };
     b.run(0.5);
@@ -389,6 +485,7 @@ void test_hsi_trim(double step)
 int main()
 {
     test_slave_clock();
+    test_slave_curve();
     test_slave_frames();
     test_app();
     test_hsi_trim(0.0025);

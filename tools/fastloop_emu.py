@@ -20,6 +20,10 @@
   spin:об/с        раскрутить модель мотора извне (вал ведут рукой)
   poke:ВЫР=ЗНАЧ    записать в переменную прошивки (ВЫР — выражение gdb, например
                    xrbus::g_xrbus.ena_); ЗНАЧ — число или @ВЫР (значение другой переменной)
+  peek:ВЫР        напечатать переменную прошивки (целое со знаком по её размеру)
+  bus:МКС[,V]      сборка «шина»: TIM5 идёт вместе с ШИМ, раз в МКС микросекунд узлу приходит
+                   кадр (как от прерывания приёма), задание растёт на V/256 шага за цикл,
+                   в поле скорости — V; bus:off — кадры прекратить
 
 Пример:
   fastloop_emu.py --elf ~/build/servo42d-fw/target-swd/xr_servo_42d.elf --data datapages.bin \
@@ -44,7 +48,7 @@ FLASH, FLASH_SIZE = 0x08000000, 0x20000
 DATA_PAGES = 0x0801E000
 STOP = 0x00100000  # сюда «возвращаются» обработчики прерываний
 
-TIM2, TIM3 = 0x40000000, 0x40000400
+TIM2, TIM3, TIM5 = 0x40000000, 0x40000400, 0x40000C00
 GPIOA, GPIOB = 0x40010800, 0x40010C00
 SPI1 = 0x40013000
 ADC = 0x40020800
@@ -491,8 +495,27 @@ def main():
     order = []
     cur = None
 
+    bus = None  # имитация кадров шины: {'step': тиков TIM5 на кадр, 'v': …, 't': …, 'next': …, 'tgt': …}
+    tim5_per = 32e6 / f_ctl
+
+    def bus_frame():
+        b = bus
+        b['tgt'] = (b['tgt'] + b['v']) & 0xFFFFFFFF
+        t0 = int(b['t']) & 0xFFFFFFFF
+        st = struct.pack('<II', t0, b['tgt'])
+        if b['staged_n'] >= 10:
+            st += struct.pack('<h', max(-32768, min(32767, round(b['v'] / 16))))
+        uc.mem_write(b['staged'], st)
+        e.w32(b['seq'], (e.r32(b['seq']) + 1) & 0xFFFFFFFF)
+
     def one_period(measure):
         nonlocal period, duty
+        if bus is not None:
+            bus['t'] += tim5_per
+            e.w32(TIM5 + 0x24, int(bus['t']) & 0xFFFF)
+            if bus['step'] and bus['t'] >= bus['next']:
+                bus['next'] += bus['step']
+                bus_frame()
         e.adc_ia = max(0, min(4095, round(2048 - m.ia / AMP_PER_LSB)))
         e.adc_ib = max(0, min(4095, round(2048 + m.ib / AMP_PER_LSB)))
         e.enc_raw = m.raw()
@@ -571,7 +594,25 @@ def main():
                 for p in reg['params'] if not arg or p['name'] in arg.split(',')))
         elif op == 'spin':
             m.w_ext = None if arg == 'off' else float(arg)
-        elif op == 'poke':
+        elif op == 'bus':
+            if bus is None:
+                out = subprocess.run(['gdb-multiarch', '-q', '-batch', args.elf,
+                                      '-ex', 'print/x (unsigned)&xrbus::g_xrbus.staged_',
+                                      '-ex', 'print sizeof(xrbus::g_xrbus.staged_)',
+                                      '-ex', 'print/x (unsigned)&xrbus::g_xrbus.seq_'],
+                                     capture_output=True, text=True).stdout
+                v = [l.split('=')[1].strip() for l in out.splitlines() if l.startswith('$')]
+                if len(v) != 3:
+                    sys.exit('gdb не нашёл xrbus::g_xrbus (сборка не «шина»?):\n' + out)
+                bus = {'staged': int(v[0], 16), 'staged_n': int(v[1]), 'seq': int(v[2], 16), 't': 0.0, 'tgt': 0}
+            if arg == 'off':
+                bus['step'] = 0
+            else:
+                us, _, vv = arg.partition(',')
+                bus['step'] = float(us) * 32.0
+                bus['v'] = int(vv or 0)
+                bus['next'] = bus['t'] + bus['step']
+        elif op in ('poke', 'peek'):
             dst, _, src = arg.partition('=')
             def where(expr):
                 out = subprocess.run(['gdb-multiarch', '-q', '-batch', args.elf, '-ex', f'print/x (unsigned)&({expr})',
@@ -581,6 +622,9 @@ def main():
                     sys.exit(f'gdb не нашёл {expr}:\n{out}')
                 return int(v[0], 16), int(v[1])
             a, n = where(dst)
+            if op == 'peek':
+                print(f'{period:7d} {dst} = {int.from_bytes(uc.mem_read(a, n), "little", signed=True)}')
+                continue
             if src.startswith('@'):
                 sa, sn = where(src[1:])
                 val = int.from_bytes(uc.mem_read(sa, sn), 'little')

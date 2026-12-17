@@ -1,0 +1,16 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "master",
+      "displayName": "Испытательный мастер XRbus (GD32F303CGT6)",
+      "generator": "Ninja",
+      "binaryDir": "$env{HOME}/build/servo42d-fw/master",
+      "toolchainFile": "${sourceDir}/../cmake/arm-none-eabi.cmake",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "master", "configurePreset": "master" }
+  ]
+}

@@ -67,7 +67,7 @@ bool Slave::on_frame(std::span<const uint8_t> frame, uint32_t t0)
     const unsigned k = node_ - 1u;
     target_ = c.target[k];
     ena_    = (c.ena >> k) & 1u;
-    staged_ = { t0, target_ };
+    staged_ = { t0, target_, c.vel[k] };
     seq_.fetch_add(1);
 
     if (c.mbx.node == 0) // ящик свободен: в его полях — период цикла мастера, нс
@@ -79,15 +79,37 @@ bool Slave::on_frame(std::span<const uint8_t> frame, uint32_t t0)
     return true;
 }
 
+float Slave::phase(uint32_t t) const
+{
+    return std::clamp(static_cast<float>(static_cast<int32_t>(t - seg_t0_)) * inv_period_, 0.0f, 1.0f + EXTRAP_MAX);
+}
+
 int32_t Slave::at(uint32_t t) const
 {
     if (inv_period_ <= 0.0f)
         return cur_; // цикл ещё не измерен (мотор в это время по шине не включён)
-    const float f = std::clamp(static_cast<float>(static_cast<int32_t>(t - seg_t0_)) * inv_period_, 0.0f,
-                               1.0f + EXTRAP_MAX);
-    const float d = f * static_cast<float>(static_cast<int32_t>(static_cast<uint32_t>(cur_) - static_cast<uint32_t>(prev_)));
+    const float f = phase(t);
+    const float d = f <= 1.0f ? f * (c1_ + f * (c2_ + f * c3_)) : dlt_ + (f - 1.0f) * m1_;
     return static_cast<int32_t>(static_cast<uint32_t>(prev_) +
                                 static_cast<uint32_t>(static_cast<int32_t>(d + (d >= 0.0f ? 0.5f : -0.5f))));
+}
+
+Slave::Point Slave::eval(uint32_t t) const
+{
+    if (inv_period_ <= 0.0f)
+        return { cur_, 0.0f };
+    const float f = phase(t);
+    float       d, m;
+    if (f <= 1.0f) {
+        d = f * (c1_ + f * (c2_ + f * c3_));
+        m = c1_ + f * (2.0f * c2_ + 3.0f * f * c3_);
+    } else {
+        d = dlt_ + (f - 1.0f) * m1_;
+        m = f >= 1.0f + EXTRAP_MAX ? 0.0f : m1_; // за пределом достройки задание встало
+    }
+    return { static_cast<int32_t>(static_cast<uint32_t>(prev_) +
+                                  static_cast<uint32_t>(static_cast<int32_t>(d + (d >= 0.0f ? 0.5f : -0.5f)))),
+             m };
 }
 
 int32_t Slave::advance(uint32_t now)
@@ -102,29 +124,44 @@ int32_t Slave::advance(uint32_t now)
             st = staged_;
         }
         seen_ = s;
+        float m0 = 0.0f;
         if (have_) {
             // Часы шины: период мастера по разности засечек; пропущенные кадры (2…LOST_CYCLES
-            // периода) делятся, выбросы сбрасывают оценку.
+            // периода) делятся, выбросы сбрасывают оценку. Деления здесь дороги (период с
+            // кадром — самый длинный в контуре): обратный период уточняется шагом Ньютона —
+            // оценка за кадр сдвигается меньше чем на 1 %, ошибка шага — её квадрат.
             const auto dt = static_cast<float>(st.t0 - last_t0_);
             if (period_ <= 0.0f) {
-                if (dt >= static_cast<float>(PERIOD_MIN) && dt <= static_cast<float>(PERIOD_MAX))
-                    period_ = dt;
+                if (dt >= static_cast<float>(PERIOD_MIN) && dt <= static_cast<float>(PERIOD_MAX)) {
+                    period_     = dt;
+                    inv_period_ = 1.0f / dt;
+                }
             } else {
-                const float r = dt / period_;
+                const float r = dt * inv_period_;
                 const auto  m = static_cast<int32_t>(r + 0.5f);
                 if (m >= 1 && m <= static_cast<int32_t>(LOST_CYCLES) && std::fabs(r - static_cast<float>(m)) < 0.1f) {
-                    period_ += (dt / static_cast<float>(m) - period_) * (1.0f / 16.0f);
+                    const float one = m == 1 ? dt : dt / static_cast<float>(m);
+                    period_ += (one - period_) * (1.0f / 16.0f);
+                    inv_period_ *= 2.0f - period_ * inv_period_;
                     missed += static_cast<uint32_t>(m - 1);
                 } else {
-                    period_ = 0.0f;
+                    period_ = inv_period_ = 0.0f;
                 }
             }
-            inv_period_ = period_ > 0.0f ? 1.0f / period_ : 0.0f;
-            prev_       = at(st.t0); // отрезок продолжается от того места, где задание сейчас
+            // Отрезок продолжается от того места и с тем наклоном, где задание сейчас.
+            const Point p = eval(st.t0);
+            prev_         = p.pos;
+            m0            = p.slope;
         } else {
             prev_ = fed_ = st.target;
         }
+        m1_      = static_cast<float>(st.vel) * static_cast<float>(256 / VEL_SCALE);
         cur_     = st.target;
+        dlt_     = static_cast<float>(static_cast<int32_t>(static_cast<uint32_t>(cur_) - static_cast<uint32_t>(prev_)));
+        // Эрмит: (3f²−2f³)·Δ + (f³−2f²+f)·m0 + (f³−f²)·m1 по степеням f.
+        c1_      = m0;
+        c2_      = 3.0f * dlt_ - 2.0f * m0 - m1_;
+        c3_      = m0 + m1_ - 2.0f * dlt_;
         seg_t0_  = st.t0;
         last_t0_ = st.t0;
         have_    = true;
