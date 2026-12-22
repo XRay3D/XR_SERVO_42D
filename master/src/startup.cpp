@@ -71,6 +71,7 @@ WEAK_HANDLER(TIMER5_IRQHandler);
 WEAK_HANDLER(TIMER6_IRQHandler);
 WEAK_HANDLER(TIMER4_IRQHandler);
 WEAK_HANDLER(EXTI1_IRQHandler);
+WEAK_HANDLER(TIMER1_IRQHandler); // таймер шагов grblHAL (сборка xr_grbl)
 
 using Handler = void (*)();
 
@@ -104,6 +105,7 @@ inline constexpr unsigned IRQ_COUNT = 60;
     v[16 + TIMER6_IRQn]           = TIMER6_IRQHandler;
     v[16 + TIMER4_IRQn]           = TIMER4_IRQHandler;
     v[16 + EXTI1_IRQn]            = EXTI1_IRQHandler;
+    v[16 + TIMER1_IRQn]           = TIMER1_IRQHandler;
     return v;
 }();
 

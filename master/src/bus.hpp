@@ -77,6 +77,16 @@ uint8_t ena();
 motion::Axis *axis(unsigned node);
 // Контур на двух узлах (один на мост); пока идёт — оси узлов ведёт он.
 motion::Path &path();
+// Внешний источник задания вместо тестовых ходов (grblHAL на мосту). Зовётся из цикла шины
+// (PendSV) раз в цикл на каждую ось: get — задание включённого узла (обороты, об/с);
+// sync — узел выключен: его положение (источник запоминает сдвиг, чтобы включение было без скачка).
+struct Source {
+    void (*get)(unsigned axis, double &pos, double &vel);
+    void (*sync)(unsigned axis, double node_pos);
+};
+void set_source(const Source *src);
+// Номер текущего цикла (с ним сравнивают Node::last_ok).
+uint32_t cycle();
 // Изменения траекторий из фона — под этим замком (PendSV не прерывает).
 struct Lock {
     Lock();

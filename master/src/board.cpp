@@ -89,4 +89,11 @@ void led(bool on)
 
 } // namespace board
 
-extern "C" void SysTick_Handler() { board::s_ms = board::s_ms + 1; }
+// Хук миллисекундного тика (сборка xr_grbl: отложенные вызовы grblHAL).
+extern "C" [[gnu::weak]] void board_tick_hook() {}
+
+extern "C" void SysTick_Handler()
+{
+    board::s_ms = board::s_ms + 1;
+    board_tick_hook();
+}

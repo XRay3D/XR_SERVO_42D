@@ -62,3 +62,49 @@ add_custom_command(TARGET xr_master.elf POST_BUILD
     COMMAND ${CMAKE_OBJCOPY} -O ihex   xr_master.elf xr_master.hex
     COMMAND ${CMAKE_SIZE} xr_master.elf
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+
+# ---------------------------------------------------------------------------------------------
+# grblHAL на том же мосту (doc/grblhal_bridge.md): G-код-контроллер, оси — узлы XRbus.
+# Ядро grblHAL (GPL-3.0) в проекте не лежит: git clone https://github.com/grblHAL/core в
+# ~/tools/grblhal/core (или -DGRBLHAL_CORE=путь). Собранная прошивка xr_grbl — под GPL-3.0.
+set(GRBLHAL_CORE "$ENV{HOME}/tools/grblhal/core" CACHE PATH "Ядро grblHAL (github.com/grblHAL/core)")
+if(EXISTS ${GRBLHAL_CORE}/grbllib.c)
+    add_subdirectory(${GRBLHAL_CORE} ${CMAKE_BINARY_DIR}/grblhal-core)
+    get_target_property(GRBL_SRC grbl INTERFACE_SOURCES)
+    set_source_files_properties(${GRBL_SRC} PROPERTIES COMPILE_OPTIONS "-w")
+
+    add_executable(xr_grbl.elf
+        src/startup.cpp
+        src/board.cpp
+        src/cdc.cpp
+        src/usb_cdc2.c
+        src/bus.cpp
+        src/motion.cpp
+        src/pass.cpp
+        src/sigline.cpp
+        grbl/driver.c
+        grbl/xr_port.cpp
+        grbl/main.c
+        grbl/syscalls.c
+        ${GD_SRC}
+    )
+    target_link_libraries(xr_grbl.elf PRIVATE grbl m)
+    target_include_directories(xr_grbl.elf PRIVATE src grbl ${ROOT}/src ${GRBLHAL_CORE})
+    target_include_directories(xr_grbl.elf SYSTEM PRIVATE
+        ${GD}/cmsis ${GD}/spl/inc ${GD}/usbd/inc ${ROOT}/vendor/cmsis)
+    target_compile_definitions(xr_grbl.elf PRIVATE GD32F30X_XD HXTAL_VALUE=25000000U)
+    target_compile_options(xr_grbl.elf PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti -fno-threadsafe-statics
+            -Wall -Wextra -Wshadow -Wundef -Wdouble-promotion>)
+    target_link_options(xr_grbl.elf PRIVATE
+        -T${CMAKE_CURRENT_SOURCE_DIR}/ld/gd32f303cg.ld
+        -Wl,-Map=${CMAKE_BINARY_DIR}/xr_grbl.map
+        -Wl,--gc-sections -Wl,--print-memory-usage -Wl,--no-warn-rwx-segments)
+    set_target_properties(xr_grbl.elf PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ld/gd32f303cg.ld)
+    add_custom_command(TARGET xr_grbl.elf POST_BUILD
+        COMMAND ${CMAKE_OBJCOPY} -O binary xr_grbl.elf xr_grbl.bin
+        COMMAND ${CMAKE_OBJCOPY} -O ihex   xr_grbl.elf xr_grbl.hex
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+else()
+    message(STATUS "Ядро grblHAL не найдено (${GRBLHAL_CORE}) — цель xr_grbl не собирается")
+endif()

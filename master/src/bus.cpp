@@ -70,6 +70,7 @@ std::array<uint32_t, MAX_N> s_ena_ms{};  // время включения или
 std::array<Node, MAX_N> s_node{};
 std::array<motion::Axis, MAX_N> s_axis{};
 motion::Path s_path;
+const Source *volatile s_source = nullptr;
 // Задания последних кадров по номеру кадра (для ошибки слежения).
 std::array<std::array<int32_t, MAX_N>, 4> s_hist{};
 std::array<uint32_t, 4> s_hist_num{};
@@ -277,9 +278,17 @@ void build()
     for (unsigned i = 0; i < n; i++) {
         motion::Axis &ax = s_axis[i];
         Node         &nd = s_node[i];
+        const Source *src = s_source;
         if (!(s_ena_on & (1u << i))) {
-            if (nd.seen)
+            if (nd.seen) {
                 ax.reset(static_cast<double>(nd.pos) / UNITS_PER_REV);
+                if (src != nullptr)
+                    src->sync(i, ax.pos());
+            }
+        } else if (src != nullptr) {
+            double p = ax.pos(), v = 0.0;
+            src->get(i, p, v);
+            ax.follow(p, v);
         } else {
             ax.step(dt);
         }
@@ -616,6 +625,8 @@ uint8_t ena()
 
 motion::Axis *axis(unsigned node) { return node >= 1 && node <= MAX_N ? &s_axis[node - 1] : nullptr; }
 motion::Path &path() { return s_path; }
+void set_source(const Source *src) { s_source = src; }
+uint32_t cycle() { return s_cycle; }
 
 bool mbx_request(uint8_t node, uint8_t op, uint16_t addr, uint16_t val)
 {
