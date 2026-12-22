@@ -32,11 +32,23 @@ bool     xr_usb_open(void);
 void     xr_axes_enable(uint8_t mask);
 uint8_t  xr_axes_present(void); // узел отвечает на кадры
 uint8_t  xr_axes_fault(void);   // узел в аварии либо пропал, будучи включённым
+// Общая линия J3.3: в «0» дольше 1 мс (авария привода или удержание мостом) — узлы выключены.
+// Возвращает true, если авария была с прошлого вызова или линия в «0» сейчас.
+bool     xr_line_alarm(void);
+bool     xr_line_low(void);
+void     xr_line_hold(uint32_t ms); // проверка: мост сам держит линию в «0»
+// После аварии: у аварийных и пропавших узлов снять ENA на несколько циклов и подать снова
+// (подъём ENA сбрасывает аварию узла), остальные не трогать. Занимает около 2 мс.
+void     xr_axes_rearm(void);
+// Счётчики цикла с прошлого вызова и по узлу k: пропуски ответов, наибольшая ошибка слежения, обороты.
+void     xr_bus_stat(uint32_t *cycles, uint32_t *late);
+void     xr_node_stat(unsigned k, uint32_t *missed, double *ferr);
 
 // Источник задания для цикла шины (зовётся из PendSV раз в цикл на ось): get — задание
-// включённой оси (обороты, об/с); sync — ось выключена, её положение в оборотах.
+// включённой оси (обороты, об/с), ему же даются положение узла из последнего ответа и ошибка
+// слежения (задание минус положение), обороты; sync — ось выключена, её положение в оборотах.
 typedef struct {
-    void (*get)(unsigned axis, double *pos, double *vel);
+    void (*get)(unsigned axis, double *pos, double *vel, double node_pos, double err);
     void (*sync)(unsigned axis, double node_pos);
 } xr_source_t;
 void     xr_set_source(const xr_source_t *src);
@@ -46,6 +58,10 @@ void     xr_set_source(const xr_source_t *src);
 // выключаются и после записи включаются снова.
 bool     xr_nvs_read(uint8_t *dst, unsigned n);
 bool     xr_nvs_write(const uint8_t *src, unsigned n);
+
+// Концевики на выводах моста (замыкают на землю, подтяжка внутренняя): бит i — ось i замкнута.
+// X — B13, Y — B14, Z — B0.
+uint8_t  xr_limit_pins(void);
 
 void     xr_reboot(void);
 

@@ -188,6 +188,9 @@ void parse(const RxBuf &rx, const Frame &f)
             const int32_t t2 = s_hist[f2 & 3][i], t1 = s_hist[f1 & 3][i];
             const auto ref  = static_cast<int32_t>(static_cast<float>(t2) + a * static_cast<float>(t1 - t2));
             ns.ferr_max     = std::max(ns.ferr_max, std::abs(r.pos - ref));
+            nd.ferr         = ref - r.pos;
+        } else {
+            nd.ferr = 0;
         }
 
         if (s_mbx.state == MbxState::busy && s_mbx.node == node && ((r.status & st::MBX) != 0) == s_mbx.flag) {
@@ -287,7 +290,7 @@ void build()
             }
         } else if (src != nullptr) {
             double p = ax.pos(), v = 0.0;
-            src->get(i, p, v);
+            src->get(i, p, v, static_cast<double>(nd.pos) / UNITS_PER_REV, static_cast<double>(nd.ferr) / UNITS_PER_REV);
             ax.follow(p, v);
         } else {
             ax.step(dt);
