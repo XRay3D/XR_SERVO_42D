@@ -2,6 +2,7 @@
 #include "board.hpp"
 #include "bus.hpp"
 #include "cdc.hpp"
+#include <algorithm>
 #include <array>
 #include <string_view>
 
@@ -23,15 +24,27 @@ std::array<uint8_t, 512> s_tx{};
 unsigned s_tx_len = 0;
 uint32_t s_tx_t   = 0;   // такты: последний байт с ПК
 Stat     s_stat{};
+// Приём: пачка байт с линии и её начало, придержанное до длины кадра.
+inline constexpr unsigned MIN_FRAME = 4;  // адрес, функция, CRC16
+std::array<char, MIN_FRAME> s_rx_held{};
+unsigned s_rx_n    = 0;
+bool     s_rx_open = false;  // пачка уже длиннее MIN_FRAME — идёт на ПК как есть
+uint32_t s_rx_t    = 0;      // такты: последний байт с линии
+uint32_t s_rx_gap  = 500 * CYC_PER_US; // пауза, которой кончается пачка: 2 байта линии, не меньше 0,5 мс
 
 // Скорость линии — из настройки порта; вне пределов (9600 … 2 Мбит/с) — скорость цикла.
 void apply(uint32_t baud, uint8_t parity)
 {
     s_lc_baud = baud;
     s_lc_par  = parity;
-    if (!bus::raw_begin(baud, parity))
-        bus::raw_begin(bus::baud(), 0);
-    s_tx_len = 0;
+    if (!bus::raw_begin(baud, parity)) {
+        baud = bus::baud();
+        bus::raw_begin(baud, 0);
+    }
+    s_tx_len  = 0;
+    s_rx_n    = 0;
+    s_rx_open = false;
+    s_rx_gap  = std::max<uint32_t>(500, 20'000'000u / std::max<uint32_t>(baud, 1)) * CYC_PER_US;
 }
 
 } // namespace
@@ -68,15 +81,36 @@ void poll()
         s_tx_t = board::cycles() - TX_IDLE_US * CYC_PER_US - 1; // передача ещё идёт — отправить сразу после неё
     }
 
-    // Линия → ПК.
+    // Линия → ПК. Обрывок короче кадра Modbus (байт-другой, за которым пауза) — не данные: линия
+    // без передатчика с терминатором держится смещением у самого порога приёмника и перед
+    // включением передатчика узла читается как «0» (байты 0x80, 0xC0, 0xF0… за миллисекунду до
+    // ответа — у дальних узлов до 9 % ответов, 22.12.2026). Первые байты пачки придерживаются,
+    // пока их не наберётся MIN_FRAME; дальше пачка идёт без задержки до паузы RX_GAP.
     std::array<char, 64> buf;
     size_t n = 0;
     const size_t room = cdc::tx_free(LINE);
-    for (int c; n < buf.size() && n < room && (c = bus::raw_getc()) >= 0;)
-        buf[n++] = static_cast<char>(c);
+    for (int c; n + MIN_FRAME <= buf.size() && n + MIN_FRAME <= room && (c = bus::raw_getc()) >= 0;) {
+        s_rx_t = board::cycles();
+        if (s_rx_open) {
+            buf[n++] = static_cast<char>(c);
+            continue;
+        }
+        s_rx_held[s_rx_n++] = static_cast<char>(c);
+        if (s_rx_n == MIN_FRAME) {
+            for (char h : s_rx_held)
+                buf[n++] = h;
+            s_rx_n    = 0;
+            s_rx_open = true;
+        }
+    }
     if (n != 0) {
         s_stat.rx += n;
         cdc::write({ buf.data(), n }, LINE);
+    }
+    if ((s_rx_open || s_rx_n != 0) && board::cycles() - s_rx_t > s_rx_gap) { // пачка кончилась
+        s_stat.junk += s_rx_n;
+        s_rx_n    = 0;
+        s_rx_open = false;
     }
 }
 

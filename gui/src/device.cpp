@@ -11,6 +11,8 @@ int16_t s16(uint16_t v) { return static_cast<int16_t>(v); }
 
 // Сколько неответов подряд считать потерей связи.
 constexpr int LOST_AFTER = 3;
+// Запись параметра можно повторить (тот же результат): на шумной линии часть ответов теряется.
+constexpr int PARAM_RETRIES = 2;
 // Как часто перечитывать параметры: их могут менять с кнопок на плате.
 constexpr qint64 PARAM_REFRESH_MS = 2000;
 
@@ -287,7 +289,7 @@ void Device::write_param(unsigned id, uint16_t raw)
             log(Level::info, tr("%1 = %2").arg(fw::qs(d.name), fw::format(d, raw)));
         else
             log(Level::error, tr("%1 = %2: %3").arg(fw::qs(d.name), fw::format(d, raw), r.error()));
-    });
+    }, PARAM_RETRIES);
     bus_.read_holding(static_cast<uint16_t>(regs::H_PARAMS + id), 1, [this, id](const ModbusRtu::Result &r) {
         if (auto it = pending_writes_.find(id); it != pending_writes_.end() && --it->second == 0)
             pending_writes_.erase(it);
@@ -327,7 +329,7 @@ void Device::write_params(const std::map<unsigned, uint16_t> &values)
                 reload_params();
                 Q_EMIT batch_written(b->ok, b->failed);
             }
-        });
+        }, PARAM_RETRIES);
     }
 }
 

@@ -41,8 +41,11 @@ std::array<uint16_t, P_COUNT> s_boot_par; // значения на момент 
 bool     s_en_prev;
 bool     s_bus_want; // XRbus: прошлое «вход EN и бит ENA» — по подъёму сбрасываются аварии
 // Команда Tune: 0 — нет; 1 — идёт измерение инерции (4 — повтор с большим током); 2 — его итог записан, следующим проходом
-// запросить измерение фиксирующего момента (уже с новыми коэффициентами контура); 3 — оно идёт.
+// запросить измерение фиксирующего момента (уже с новыми коэффициентами контура); 3 — оно идёт;
+// 5 — вал возвращается в исходную точку.
 uint8_t  s_tune;
+int32_t  s_tune_pos0; // положение вала перед Tune, шаги входа
+bool     s_tune_ok;   // итог измерений — на время возврата вала
 uint32_t s_t_slow;
 storage::CalData s_cal; // 520 байт — не на стеке
 
@@ -259,6 +262,7 @@ Result start_test(ctl::TestReq rq)
     g_ctl.request_test(rq);
     if (rq == ctl::TestReq::ident) {
         s_tune        = 1;
+        s_tune_pos0   = g_ctl.position().actual;
         g_status.tune = Tune::running;
     }
     return Result::ok;
@@ -268,6 +272,21 @@ void tune_finish(bool ok)
 {
     s_tune        = 0;
     g_status.tune = ok ? Tune::ok : Tune::failed;
+}
+
+// Конец измерений Tune: вал — обратно туда, где стоял до команды. Толчок всегда идёт в одну
+// сторону (около оборота), и без возврата повторные Tune уводили ось к концу хода
+// (22.12.2026: оси с винтами упёрлись в края после десятка запусков).
+void tune_end(bool ok)
+{
+    if (g_ctl.state != ctl::State::run) {
+        tune_finish(ok);
+        return;
+    }
+    s_tune_ok       = ok;
+    g_ctl.ret_steps = (s_tune_pos0 - g_ctl.position().actual) * (g_par[P_DIR_INV] ? -1 : 1);
+    g_ctl.request_test(ctl::TestReq::ret);
+    s_tune = 5;
 }
 
 // Команда Tune: два измерения подряд, итоги — в параметры. Между ними проходит не меньше
@@ -294,7 +313,7 @@ void tune_task()
                 g_ctl.ident_frac = std::min(2.0f * g_ctl.ident_frac, ctl::IDENT_I_FRAC_MAX);
                 s_tune           = 4;
             } else {
-                tune_finish(false);
+                tune_end(false);
             }
         } else if (s_tune == 1) {
             set(P_ACCEL_A, g_ctl.ident_accel_per_amp);
@@ -306,7 +325,7 @@ void tune_task()
             float      ph  = std::atan2(cog.b, cog.a) * (180.0f / std::numbers::pi_v<float>);
             set(P_COG_AMP, std::hypot(cog.a, cog.b) * 1e3f);
             set(P_COG_PH, ph < -0.5f ? ph + 360.0f : ph);
-            tune_finish(true);
+            tune_end(true);
         }
         break;
     case 2:
@@ -316,6 +335,10 @@ void tune_task()
     case 4: // повтор измерения инерции: прошлый проход фона дал контуру вернуть задание к валу
         g_ctl.request_test(ctl::TestReq::ident);
         s_tune = 1;
+        break;
+    case 5: // возврат вала в исходную точку
+        if (id != ctl::Ident::running)
+            tune_finish(s_tune_ok);
         break;
     default:
         break;

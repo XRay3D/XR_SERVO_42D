@@ -12,6 +12,7 @@ namespace board {
 namespace {
 
 constexpr uint16_t RX_ERRORS = USART_STS_PEF | USART_STS_FEF | USART_STS_NEF | USART_STS_OREF;
+constexpr unsigned MIN_FRAME = 4; // адрес, функция, CRC16
 
 std::array<uint8_t, 256> s_rx;
 volatile uint16_t        s_rx_len;   // принято байт текущего кадра
@@ -81,17 +82,24 @@ extern "C" void USART1_IRQHandler()
         // Чтение данных после чтения состояния сбрасывает флаги приёма, ошибок и паузы.
         const auto d = static_cast<uint8_t>(USART1->DAT);
         if ((sts & (USART_STS_RXDNE | RX_ERRORS)) && !s_tx_active) {
-            if (s_rx_ready) { // прошлый кадр фон не забрал — он устарел
-                s_rx_ready = 0;
-                s_rx_len   = 0;
-                s_rx_bad   = false;
-            }
-            const unsigned n = s_rx_len;
-            if ((sts & RX_ERRORS) || n >= s_rx.size()) {
-                s_rx_bad = true;
-            } else {
-                s_rx[n]  = d;
-                s_rx_len = static_cast<uint16_t>(n + 1);
+            // Кадр, который фон ещё не забрал (он опрашивает раз в 1 мс), байт после него не
+            // портит: мастер, отпуская передатчик, роняет линию в «0» на несколько микросекунд
+            // (мост XRbus — через 12 бит после запроса), и этот провал читается как байт. Без
+            // этого через мост проходил один запрос из десяти. Короткий мусор (меньше самого
+            // короткого кадра Modbus) новый кадр вытесняет.
+            if (s_rx_ready < MIN_FRAME) {
+                if (s_rx_ready) {
+                    s_rx_ready = 0;
+                    s_rx_len   = 0;
+                    s_rx_bad   = false;
+                }
+                const unsigned n = s_rx_len;
+                if ((sts & RX_ERRORS) || n >= s_rx.size()) {
+                    s_rx_bad = true;
+                } else {
+                    s_rx[n]  = d;
+                    s_rx_len = static_cast<uint16_t>(n + 1);
+                }
             }
             s_rx_ms = hal::millis();
         }
@@ -150,6 +158,11 @@ void uart_tx(std::span<const uint8_t> buf)
     s_tx_left    = static_cast<uint16_t>(buf.size());
     s_tx_active  = true;
     s_tx_pending = true;
+    // Передатчик — сразу, за всю паузу до ответа (не меньше 2 мс): отпущенная линия с
+    // терминатором держится смещением на грани порога приёмников (120 Ом против 680 Ом — около
+    // 0,3 В), и мастер, не увидев перед старт-битом твёрдой «1», терял начало ответа (2 % ответов
+    // через мост XRbus, 22.12.2026). Мастер к этому времени запрос закончил: кадр закрыт паузой.
+    pin_set(GPIOD, PD_RS485_DE);
 }
 
 bool uart_tx_busy()

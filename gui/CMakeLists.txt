@@ -93,6 +93,24 @@ target_link_libraries(device_check PRIVATE
     Qt6::SerialPort
 )
 
+# Подбор отставания потока (вкладка «Подбор») из командной строки — для платы без окна.
+qt_add_executable(fit_cli
+    tools/fit_cli.cpp
+    src/device.cpp
+    src/device.hpp
+    src/flux_fit.cpp
+    src/flux_fit.hpp
+    src/modbus_rtu.cpp
+    src/modbus_rtu.hpp
+)
+target_include_directories(fit_cli PRIVATE src ${FW_DIR}/src)
+target_compile_definitions(fit_cli PRIVATE HOST_BUILD=1 FW_VERSION=${FW_VERSION} QT_NO_KEYWORDS QT_NO_CAST_FROM_ASCII)
+target_compile_options(fit_cli PRIVATE -Wall -Wextra -Wshadow)
+target_link_libraries(fit_cli PRIVATE
+    Qt6::Core
+    Qt6::SerialPort
+)
+
 enable_testing()
 set(SIM_PTY "$ENV{HOME}/build/servo42d-fw/host/sim_pty" CACHE FILEPATH "Виртуальная плата (пресет host прошивки)")
 add_test(NAME device COMMAND device_check ${SIM_PTY})

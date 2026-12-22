@@ -50,8 +50,8 @@ class Bus:
     def __init__(self, port: str, baud: int, addr: int, parity: str):
         self.addr = addr
         if port == "bridge":  # прозрачный порт RS485 моста XRbus (master/src/pass.hpp)
-            import serial.tools.list_ports
-            ps = [p for p in serial.tools.list_ports.comports() if p.vid == 0x28E9 and p.pid == 0x018A and
+            from serial.tools import list_ports  # не «import serial.tools…»: имя serial стало бы локальным
+            ps = [p for p in list_ports.comports() if p.vid == 0x28E9 and p.pid == 0x018A and
                   ("rs485" in (p.interface or "").lower() or (p.location or "").endswith(".2"))]
             if not ps:
                 sys.exit("порт RS485 моста не найден (xrmaster.py ports)")
@@ -64,6 +64,12 @@ class Bus:
         self.ser.reset_input_buffer()
         self.ser.write(frame)
         head = self.ser.read(3)
+        # Перед ответом бывает мусор (линия, пока её никто не держит, читается как «0»: байт 0x80,
+        # 0xC0, 0x00… до включения передатчика привода): ответ начинается с адреса и кода запроса.
+        for _ in range(8):
+            if len(head) < 3 or (head[0] == self.addr and head[1] & 0x7F == pdu[0]):
+                break
+            head = head[1:] + self.ser.read(1)
         if len(head) < 3:
             raise ModbusError("нет ответа")
         if head[1] & 0x80:

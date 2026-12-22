@@ -127,14 +127,15 @@ void ModbusRtu::read_chain(std::shared_ptr<Chain> c)
     });
 }
 
-void ModbusRtu::write_single(uint16_t addr, uint16_t value, Handler h)
+void ModbusRtu::write_single(uint16_t addr, uint16_t value, Handler h, int retries)
 {
     QByteArray pdu;
     pdu.append(static_cast<char>(0x06));
     put16(pdu, addr);
     put16(pdu, value);
-    // Запись не повторяем: команда могла исполниться, а потеряться только ответ.
-    enqueue(std::move(pdu), 8, 0, std::move(h));
+    // Команду не повторяем: она могла исполниться, а потеряться только ответ. Запись параметра
+    // повторять можно — вызывающий задаёт retries.
+    enqueue(std::move(pdu), 8, retries, std::move(h));
 }
 
 void ModbusRtu::write_multiple(uint16_t addr, std::span<const uint16_t> values, Handler h, int retries, int timeout_ms)
@@ -193,11 +194,19 @@ void ModbusRtu::on_ready_read()
         rx_.clear();
         return;
     }
+    // Перед ответом бывает мусор: линия RS485, пока её никто не держит, у порога приёмника
+    // читается как «0», и до включения передатчика устройства приходит лишний байт (0x80, 0xC0,
+    // 0x00…). Ответ начинается с нашего адреса и кода запроса (при исключении — со старшим битом).
+    const auto fn = static_cast<uint8_t>(cur_.frame[1]);
+    for (;;) {
+        const auto *p = reinterpret_cast<const uint8_t *>(rx_.constData());
+        if (rx_.isEmpty() || (p[0] == set_.addr && (rx_.size() < 2 || (p[1] & 0x7F) == fn)))
+            break;
+        rx_.remove(0, 1);
+    }
     if (rx_.size() < 2)
         return;
     const auto *b = reinterpret_cast<const uint8_t *>(rx_.constData());
-    if (b[0] != set_.addr)
-        return; // чужой или битый кадр: дождёмся тайм-аута и повторим
     const bool exc  = b[1] & 0x80;
     const int  need = exc ? 5 : cur_.expect;
     if (rx_.size() < need)
@@ -216,7 +225,6 @@ void ModbusRtu::on_ready_read()
         finish(std::unexpected(u"исключение: "_s + exception_text(b[2])));
         return;
     }
-    const uint8_t fn = static_cast<uint8_t>(cur_.frame[1]);
     Regs regs;
     if (fn == 0x03 || fn == 0x04) {
         const int n = b[2] / 2;

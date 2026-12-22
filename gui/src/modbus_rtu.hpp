@@ -37,7 +37,8 @@ public:
     // Чтение любой длины: длинные блоки делятся на запросы по 120 регистров.
     void read_holding(uint16_t addr, uint16_t count, Handler h) { read(0x03, addr, count, std::move(h)); }
     void read_input(uint16_t addr, uint16_t count, Handler h) { read(0x04, addr, count, std::move(h)); }
-    void write_single(uint16_t addr, uint16_t value, Handler h);
+    // retries — как у write_multiple: для записей, которые можно повторить (параметры).
+    void write_single(uint16_t addr, uint16_t value, Handler h, int retries = 0);
     // retries — повторы при неответе: только для повторяемых записей (команды загрузчика);
     // timeout_ms > 0 — свой срок ответа вместо общего.
     void write_multiple(uint16_t addr, std::span<const uint16_t> values, Handler h, int retries = 0,

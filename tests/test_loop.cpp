@@ -118,6 +118,7 @@ int main()
 
     section("измерение инерции");
     const double k_true = rig.m.pp * rig.m.psi / rig.m.j / (2 * std::numbers::pi);
+    const double tune_from = rig.m.turns();
     CHECK(app::command(app::cmd_tune) == app::Result::ok);
     CHECK(app::g_status.tune == app::Tune::running);
     CHECK(app::command(app::cmd_jog_pos) == app::Result::busy);
@@ -131,6 +132,10 @@ int main()
     CHECK(state_is(State::run));
     std::printf("  ускорение на ампер: измерено %u, истинное %.0f (об/с²)/А; поток %u мкВб; фикс. момент %u мА, %u°\n",
                 g_par[P_ACCEL_A], k_true, g_par[P_FLUX], g_par[P_COG_AMP], g_par[P_COG_PH]);
+    // После Tune вал — там же, где стоял: толчок идёт в одну сторону, без возврата повторные
+    // Tune уводили бы ось к концу хода.
+    std::printf("  вал после Tune: %+.4f оборота от исходной точки\n", rig.m.turns() - tune_from);
+    CHECK_ABS_LE(rig.m.turns() - tune_from, 0.01);
 
     section("Tune на собранной оси: трение, вес, инерция");
     {
@@ -140,25 +145,41 @@ int main()
         struct Load {
             const char *name;
             double      coulomb, load, jmul; // Н·м, Н·м, множитель инерции
+            double      visc = 0.0;          // вязкое трение, Н·м·с/рад (густая смазка винта)
         };
         const auto saved = g_par; // дальше тесты — на голом моторе, с его Tune
         const Motor m0   = rig.m;
         for (const Load &l : { Load{ "трение 0,3 А", 0.05, 0.0, 1.0 }, Load{ "трение 0,7 А", 0.12, 0.0, 1.0 },
                                Load{ "вес против хода 0,2 А", 0.004, 0.035, 1.0 },
                                Load{ "вес по ходу 0,2 А", 0.004, -0.035, 1.0 },
-                               Load{ "инерция ×20, трение 0,15 А", 0.025, 0.0, 20.0 } }) {
+                               Load{ "инерция ×20, трение 0,15 А", 0.025, 0.0, 20.0 },
+                               // Трение растёт со скоростью: 0,4 А на месте и ещё 0,12 А на 10 об/с
+                               // (ось с густой смазкой, 22.12.2026): разгон идёт по кривой.
+                               Load{ "трение 0,4 А + вязкое", 0.067, 0.0, 1.0, 3.2e-4 },
+                               // То же, но ток замера едва больше трения на конечной скорости:
+                               // толчок добирает её по затухающей кривой.
+                               Load{ "трение 0,36 А + вязкое", 0.060, 0.0, 1.0, 2.2e-4 },
+                               // Как у оси 22.12.2026: 0,33 А на месте и 0,5 А на 10 об/с. Быстрый
+                               // толчок идёт в основном на малой скорости, второй участок — на
+                               // большой: без учёта роста трения выходило +55 %.
+                               Load{ "трение 0,33 А, сильное вязкое", 0.055, 0.0, 1.0, 4.5e-4 } }) {
             rig.m.m_coulomb = l.coulomb;
+            rig.m.b_visc    = l.visc > 0.0 ? l.visc : m0.b_visc;
             rig.m.m_load    = l.load;
             rig.m.j         = m0.j * l.jmul;
             rig.run(0.3);
             const double k = rig.m.pp * rig.m.psi / rig.m.j / (2 * std::numbers::pi);
+            const double from = rig.m.turns();
             CHECK(app::command(app::cmd_tune) == app::Result::ok);
             CHECK(rig.run_until([] { return app::g_status.tune != app::Tune::running; }, 30.0));
             CHECK(app::g_status.tune == app::Tune::ok);
             rig.run(0.2);
-            std::printf("  %-28s ток замера %.2f·Imax, ускорение на ампер %5u (истинное %5.0f, %+.1f %%)\n", l.name,
-                        static_cast<double>(g_ctl.ident_frac), g_par[P_ACCEL_A], k, (g_par[P_ACCEL_A] / k - 1) * 100);
+            std::printf("  %-28s ток замера %.2f·Imax, ускорение на ампер %5u (истинное %5.0f, %+.1f %%), поток %u мкВб (%+.1f %%)\n",
+                        l.name, static_cast<double>(g_ctl.ident_frac), g_par[P_ACCEL_A], k, (g_par[P_ACCEL_A] / k - 1) * 100,
+                        g_par[P_FLUX], (g_par[P_FLUX] / (rig.m.psi * 1e6) - 1) * 100);
             CHECK_NEAR(g_par[P_ACCEL_A], k, 0.08 * k);
+            CHECK_NEAR(g_par[P_FLUX], rig.m.psi * 1e6, 0.05 * rig.m.psi * 1e6);
+            CHECK_ABS_LE(rig.m.turns() - from, 0.01); // вал вернулся
             CHECK(state_is(State::run) && g_ctl.faults == 0);
         }
         rig.m = Motor(m0);

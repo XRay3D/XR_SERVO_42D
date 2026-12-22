@@ -214,11 +214,11 @@ void exec(char *line)
         cdc::write(HELP);
     } else if (!std::strcmp(c, "info")) {
         const pass::Stat ps = pass::stat();
-        cdc::printf("INFO n=%u period=%luus baud=%lu run=%u ena=0x%02X hold=%u rs485=%lu/%lu/%lu\r\n", bus::n(),
+        cdc::printf("INFO n=%u period=%luus baud=%lu run=%u ena=0x%02X hold=%u rs485=%lu/%lu/%lu/%lu\r\n", bus::n(),
                     static_cast<unsigned long>(bus::period_us()), static_cast<unsigned long>(bus::baud()),
                     bus::running() ? 1u : 0u, bus::ena(), bus::hold() ? 1u : 0u,
                     static_cast<unsigned long>(ps.frames), static_cast<unsigned long>(ps.rx),
-                    static_cast<unsigned long>(ps.dropped));
+                    static_cast<unsigned long>(ps.dropped), static_cast<unsigned long>(ps.junk));
     } else if (!std::strcmp(c, "echo") && num(arg[1], a1)) {
         s_echo = a1 != 0;
         ok();

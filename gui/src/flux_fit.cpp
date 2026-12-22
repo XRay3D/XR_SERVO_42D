@@ -100,6 +100,7 @@ constexpr double ID_LOW_MAX   = 0.10; // А: больше — уже ослаб�
 constexpr double ID_FW_MIN    = 0.15; // А: меньше — индуктивность по такой точке не видна
 constexpr double SETTLE_S     = 0.25;  // после расчётного конца разгона до начала записи
 constexpr double WINDOW_MIN_S = 0.11;  // окно не короче этого (из целого числа пар оборотов)
+constexpr int    STOP_MARGIN_MS = 30;  // «стоп» — через столько после расчётного конца записи
 constexpr uint16_t REGEN_MAX  = 10;   // Regen max на время подбора, 0,1 Вт
 constexpr unsigned ROWS       = scope::BUF_SAMPLES / 4;
 
@@ -134,7 +135,16 @@ FluxFit::FluxFit(Device *dev, QObject *parent) : QObject(parent), dev_(dev)
         if (stage_ != Stage::arm || !active)
             return;
         const double rpm = runs_[cur_].rpm;
-        set_stage(Stage::moving, static_cast<int>(decim_for(rpm) * ROWS / (dev_->param(P_PWM_KHZ).value_or(25) * 1e3) * 1000) + 6000);
+        const int cap_ms = static_cast<int>(decim_for(rpm) * ROWS / (dev_->param(P_PWM_KHZ).value_or(25) * 1e3) * 1000);
+        set_stage(Stage::moving, cap_ms + 6000);
+        // Стоп — по расчётному концу записи, не дожидаясь опроса: каждая лишняя доля секунды —
+        // обороты вала, а у оси с винтом ход ограничен.
+        QTimer::singleShot(cap_ms + STOP_MARGIN_MS, this, [this, idx = cur_] {
+            if (stage_ == Stage::moving && cur_ == idx && !stop_sent_) {
+                dev_->command(app::cmd_stop);
+                stop_sent_ = true;
+            }
+        });
     });
     connect(dev_, &Device::scope_captured, this, [this](const ScopeCapture &cap) {
         if (stage_ != Stage::moving)
@@ -201,8 +211,9 @@ FluxFit::Plan FluxFit::make_plan(bool with_ld) const
     const double top = p.high.empty() ? p.low.back() : p.high.back();
     const double v   = top / 60.0;
     p.t_cap    = decim_for(top) * ROWS / f;
-    // Вращение идёт до конца записи и ещё около 0,35 с, пока опрос не увидит её конец; затем стоп.
-    p.revs_max = v * (spinup_s(top) - t_accel(top) / 2 + p.t_cap + 0.35) + v * v / (2 * accel());
+    // Вращение идёт до конца записи и ещё около 0,15 с (взвод осциллографа и команда «стоп» по
+    // Modbus); затем остановка.
+    p.revs_max = v * (spinup_s(top) - t_accel(top) / 2 + p.t_cap + 0.15) + v * v / (2 * accel());
     return p;
 }
 

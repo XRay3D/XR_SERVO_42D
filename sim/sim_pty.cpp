@@ -100,6 +100,7 @@ int main(int argc, char **argv)
     const char *boot_dump = nullptr;
     double      power_on  = 0.0; // окно загрузчика при старте, с
     double      lag_deg = 0.0, lag_us = 0.0;
+    double      coulomb = -1.0; // сухое трение оси, Н·м (меньше нуля — как у модели)
     for (int i = 1; i < argc; i++) {
         std::string k = argv[i];
         if (k == "--calibrated")
@@ -116,8 +117,10 @@ int main(int argc, char **argv)
             power_on = std::atof(argv[++i]) * 1e-3;
         else if (k == "--lag" && i + 1 < argc && std::sscanf(argv[i + 1], "%lf,%lf", &lag_deg, &lag_us) == 2)
             i++;
+        else if (k == "--coulomb" && i + 1 < argc)
+            coulomb = std::atof(argv[++i]);
         else {
-            std::fprintf(stderr, "ключи: [--link ПУТЬ] [--calibrated] [--en 0|1] [--speed K] [--boot-dump ФАЙЛ] [--power-on МС] [--lag ГРАД,МКС]\n");
+            std::fprintf(stderr, "ключи: [--link ПУТЬ] [--calibrated] [--en 0|1] [--speed K] [--boot-dump ФАЙЛ] [--power-on МС] [--lag ГРАД,МКС] [--coulomb Н·м]\n");
             return 2;
         }
     }
@@ -158,6 +161,8 @@ int main(int argc, char **argv)
     rig.init_app();
     rig.m.flux_lag   = lag_deg * M_PI / 180.0;
     rig.m.flux_delay = lag_us * 1e-6;
+    if (coulomb >= 0.0)
+        rig.m.m_coulomb = coulomb;
     if (calibrated) {
         rig.ideal_lut();
         g_ctl.calibrated = true;

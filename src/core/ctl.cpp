@@ -30,10 +30,15 @@ constexpr float    LAG_W0       = 2.0f;   // об/с: скорость, к ко�
 constexpr float    WANT_TAU_S   = 0.002f; // сглаживание запроса тока q для упреждения ослабления поля
 constexpr float    TEST_DEC_SHARE = 0.7f; // доля расчётного торможения, на которую рассчитывает тестовый ход
 constexpr float    IDENT_W       = 10.0f;  // до какой скорости разгонять, об/с
+constexpr float    IDENT_W_FLUX  = 3.0f;   // поток меряется, если толчок набрал не меньше этого, об/с
+constexpr float    IDENT_B_MAX   = 300.0f; // рост трения со скоростью — не больше этого, (об/с²)/(об/с)
 constexpr float    IDENT_MAX_S   = 0.5f;   // предел времени разгона
 constexpr float    IDENT_COAST_S = 0.03f;  // выбег не короче этого и не длиннее толчка (тяжёлой оси — дольше)
 constexpr float    IDENT_SETTLE  = 5.0f;   // после смены тока отсчёты не берутся 5/ωн наблюдателя
 constexpr uint32_t IDENT_MIN_N   = 30;     // отсчётов на участок не меньше этого
+// Возврат вала после Tune (TestReq::ret): скорость и ускорение, об/с и об/с².
+constexpr float    RET_VEL      = 2.0f;
+constexpr float    RET_ACC      = 20.0f;
 // Измерение фиксирующего момента: медленный ход туда и обратно.
 constexpr float    COG_HZ       = 30.0f;  // частота фиксирующего момента на этом ходу
 constexpr float    COG_PERIODS  = 30.0f;  // столько его периодов усредняется на каждом ходу
@@ -442,9 +447,20 @@ void Ctl::fast_command()
     const Cfg &c = cfg();
 
     TestReq rq = req_test.get() != TestReq::none ? req_test.take() : TestReq::none;
-    if (rq == TestReq::ident || rq == TestReq::cog) {
+    if (rq == TestReq::ident || rq == TestReq::cog || rq == TestReq::ret) {
         if (st != State::run || test.mode != Test::off || cmdf.moving()) {
             ident = Ident::failed;
+        } else if (rq == TestReq::ret) {
+            // Возврат вала после Tune: один ход на ret_steps, спокойно.
+            const int32_t d = ret_steps;
+            if (d == 0) {
+                ident = Ident::done;
+            } else {
+                const float spr = static_cast<float>(c.steps_rev);
+                ident    = Ident::running;
+                ret_run_ = true;
+                test.start(Test::ret, d > 0 ? 1 : -1, RET_VEL * spr, RET_ACC * spr, RET_ACC * spr, d > 0 ? d : -d, 1, 0);
+            }
         } else if (rq == TestReq::ident) {
             test.mode = Test::ident;
             test.stop = false;
@@ -479,6 +495,10 @@ void Ctl::fast_command()
     const int32_t sub = cmdf.sub;
     const int32_t tn  = test.tick(c, rq, iq_limited_, obs.w * static_cast<float>(c.steps_rev), leg_dec_);
     const Test    tm  = test.mode;
+    if (ret_run_ && tm == Test::off) [[unlikely]] { // ход возврата кончился (или остановлен командой)
+        ret_run_ = false;
+        ident    = Ident::done;
+    }
     // Задание шины: 1/256 шага → 1/sub шага (sub — степень двойки), остаток копится.
     int32_t bus_in = 0;
     if (bus_d != 0 || bus_rem_ != 0) {
@@ -492,7 +512,7 @@ void Ctl::fast_command()
         cmdf.update(0);
         return;
     }
-    const float   tf  = tm == Test::move || tm == Test::jog || tm == Test::cog ? static_cast<float>(test.dir) * test.frac : 0.0f;
+    const float   tf  = tm == Test::move || tm == Test::jog || tm == Test::cog || tm == Test::ret ? static_cast<float>(test.dir) * test.frac : 0.0f;
     const auto    ts  = static_cast<int32_t>(tf * static_cast<float>(sub));
     cmdf.update(step_in_.update(step_delta * c.dir_sign, step_age_, sub) + tn * sub + ts - test_sub_ + bus_in * c.dir_sign);
     test_sub_ = ts;
@@ -701,7 +721,8 @@ PwmDuty Ctl::run_step(const Cfg &c, bool servo)
 // На первом выбеге ток нулевой, и напряжение по оси q равно ЭДС — отсюда потокосцепление.
 float Ctl::ident_step(const Cfg &c)
 {
-    // Ускорение на ампер — по двум участкам: толчок током i и выбег без тока. На каждом
+    // Ускорение на ампер — по двум участкам: толчок током i и выбег без тока (при повторе Tune
+    // с большим током — участок на половине тока, см. IDENT_I_FRAC в ctl.hpp). На каждом
     // ускорение постоянно, и его даёт наклон прямой по оценке скорости: наблюдатель при
     // постоянном ускорении отстаёт на постоянную величину (≈ a·2/ωн), на наклон это не влияет.
     // Постоянный момент нагрузки (трение, преднатяг, вес оси) одинаков на обоих участках и
@@ -712,6 +733,7 @@ float Ctl::ident_step(const Cfg &c)
     const float    wn     = c.obs_kp / (2.0f * c.dt);
     const uint32_t settle = static_cast<uint32_t>(IDENT_SETTLE / wn * c.f_ctl) + 1u;
     const float    t      = static_cast<float>(id_.t) * c.dt;
+    const float    i_coast = ident_frac > IDENT_I_FRAC ? 0.5f * i_id : 0.0f;
     float          iq     = 0.0f;
 
     // Задание после измерения ставится в текущее положение — возврата рывком не будет.
@@ -728,47 +750,81 @@ float Ctl::ident_step(const Cfg &c)
         return 0.0f;
     }
     id_.t++;
+    id_.W += (obs.w - id_.w0) * c.dt;
     switch (id_.phase) {
     case 0: // толчок
         iq = i_id;
-        if (id_.t > settle)
-            id_.a.add(t, obs.w, foc.iq);
-        if ((obs.w - id_.w0 >= IDENT_W && id_.a.n >= IDENT_MIN_N) || obs.w - id_.w0 >= 3.0f * IDENT_W ||
+        if (id_.t > settle) {
+            id_.a.add(t, obs.w, foc.iq, id_.W);
+            // Потокосцепление — наклон напряжения q по скорости: vq = R·iq + ωэ·(L·id + ψ), ток
+            // постоянный. Падение на сопротивлении, мёртвое время моста и отставание оценки
+            // скорости (при постоянном ускорении оно постоянно) уходят в смещение прямой.
+            id_.e.add(obs.w - id_.w0, foc.vq - c.foc.l * obs.w * c.w_e_scale * foc.id, 0.0f);
+        }
+        if ((obs.w - id_.w0 >= IDENT_W && id_.a.f.n >= IDENT_MIN_N) || obs.w - id_.w0 >= 3.0f * IDENT_W ||
             id_.t >= static_cast<uint32_t>(IDENT_MAX_S * c.f_ctl)) {
             id_.push  = id_.t;
             id_.wp    = obs.w;
             id_.t     = 0;
             id_.phase = 1;
-            if (id_.wp - id_.w0 < 0.5f) { // вал не разогнался: зажат или нагрузка слишком велика
+            // Вал не разогнался (зажат, нагрузка слишком велика) либо разгоняется еле-еле: ток
+            // лишь немного больше трения оси — замер был бы грубым. Есть запас по току — ещё раз
+            // с большим (app.cpp).
+            if (id_.wp - id_.w0 < 0.5f || (id_.wp - id_.w0 < IDENT_W && ident_frac < IDENT_I_FRAC_MAX)) {
                 ident_stuck = true;
                 finish(false);
             }
         }
         break;
-    case 1: // выбег: наклон и потокосцепление (по ЭДС)
+    case 1: // выбег без тока; при повторе с большим током — участок на половине тока толчка
+        iq = i_coast;
         if (id_.t > settle) {
-            id_.b.add(t, obs.w, foc.iq);
-            if (std::fabs(obs.w) > 1.0f) {
-                id_.psi += (foc.vq - c.foc.r * foc.iq) / (obs.w * c.w_e_scale) - c.foc.l * foc.id;
-                id_.psi_n++;
-            }
+            id_.b.add(t, obs.w, foc.iq, id_.W);
+            id_.f.add(obs.w - id_.w0, foc.vq - c.foc.l * obs.w * c.w_e_scale * foc.id, 0.0f);
         }
         // До половины набранной скорости (дальше трение может остановить вал) или до предела.
-        if (id_.b.n >= IDENT_MIN_N &&
+        if (id_.b.f.n >= IDENT_MIN_N &&
             (obs.w - id_.w0 <= 0.5f * (id_.wp - id_.w0) ||
              id_.t >= std::max(static_cast<uint32_t>(IDENT_COAST_S * c.f_ctl), id_.push))) {
-            const float di = id_.a.mean_i() - id_.b.mean_i();
-            const float k  = id_.a.n >= IDENT_MIN_N && di > 0.0f ? (id_.a.slope() - id_.b.slope()) / di : 0.0f;
-            ident_accel_per_amp = k;
-            ident_flux          = id_.psi_n ? std::max(id_.psi / static_cast<float>(id_.psi_n), 0.0f) : 0.0f;
-            id_.t               = 0;
-            id_.phase           = 2;
+            id_.t     = 0;
+            id_.phase = 2;
         }
         break;
     default: // торможение тем же током до малой скорости, затем итог
         iq = -i_id;
-        if (obs.w - id_.w0 <= 0.1f * (id_.wp - id_.w0) || id_.t >= 2u * id_.push)
+        // Итог считается здесь, по куску за период: расчёт целиком в одном периоде быстрого
+        // контура — лишние десятки микросекунд (у сборки «шина» запаса на них нет).
+        if (id_.t == 1) {
+            id_.ra = id_.a.reduce();
+        } else if (id_.t == 2) {
+            id_.rb = id_.b.reduce();
+        } else if (id_.t == 3) {
+            // Ускорение на участке — α − b·w: постоянная часть (ток минус трение покоя) и рост
+            // трения со скоростью (густая смазка винта), общий для обоих участков. Прямая w(t)
+            // на каждом участке давала ускорение на его средней скорости, а они разные (толчок
+            // — с нуля, второй участок — у набранной скорости): рост трения приписывался
+            // инерции, у оси с трением 0,35 А на месте и 0,5 А на 10 об/с — до +55 %
+            // (22.12.2026). b — по кривизне обоих участков, не меньше нуля.
+            const float den = id_.ra.rWW + id_.rb.rWW;
+            const float b   = den > 0.0f ? std::clamp(-(id_.ra.rWw + id_.rb.rWw) / den, 0.0f, IDENT_B_MAX) : 0.0f;
+            const float di  = id_.a.f.mean_i() - id_.b.f.mean_i();
+            ident_accel_per_amp =
+                id_.a.f.n >= IDENT_MIN_N && di > 0.0f && id_.ra.stt > 0.0f && id_.rb.stt > 0.0f
+                    ? ((id_.ra.stw + b * id_.ra.stW) / id_.ra.stt - (id_.rb.stw + b * id_.rb.stW) / id_.rb.stt) / di
+                    : 0.0f;
+        } else if (id_.t == 4) {
+            // Поток — общий наклон двух участков (у каждого своё смещение: свой ток и своё
+            // отставание оценки скорости). Прежняя оценка — vq / ωэ на выбеге без тока — годилась
+            // только свободному валу: под трением собранной оси вал тормозит за миллисекунды,
+            // оценка скорости отстаёт и завышена, поток выходил заниженным на 15–40 %
+            // (22.12.2026, оси с преднатягом гаек).
+            const float sxx = id_.e.sxx() + id_.f.sxx();
+            ident_flux = id_.wp - id_.w0 >= IDENT_W_FLUX && sxx > 0.0f
+                             ? std::max((id_.e.sxy() + id_.f.sxy()) / (sxx * c.w_e_scale), 0.0f)
+                             : 0.0f;
+        } else if (obs.w - id_.w0 <= 0.1f * (id_.wp - id_.w0) || id_.t >= 2u * id_.push) {
             finish(ident_accel_per_amp > 1.0f);
+        }
         break;
     }
     return iq;

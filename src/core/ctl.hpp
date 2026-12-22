@@ -40,15 +40,18 @@ inline constexpr unsigned COUNT       = 12;
 inline constexpr uint32_t ALL         = (1u << COUNT) - 1;
 } // namespace flt
 
-enum class Test : uint8_t { off, jog, move, ident, cog };
-enum class TestReq : uint8_t { none, jog_pos, jog_neg, move, stop, ident, cog };
+enum class Test : uint8_t { off, jog, move, ident, cog, ret };
+// ret — ход на Ctl::ret_steps шагов и остановка (возврат вала после Tune); итог — в Ctl::ident.
+enum class TestReq : uint8_t { none, jog_pos, jog_neg, move, stop, ident, cog, ret };
 
 // Ход измерения, запрошенного через TestReq::ident (инерция и потокосцепление) либо
 // TestReq::cog (фиксирующий момент). Команда Tune выполняет их по очереди (app.cpp).
 // Ток измерения инерции (Tune), доля Imax: начальный и наибольший. Если вал при начальном
 // не разгоняется, Tune повторяет замер с вдвое большим током, до наибольшего. Постоянная
-// нагрузка (трение, вес) измерению не мешает: разгон и торможение идут одним током, и она
-// вычитается; нужно только, чтобы ток её превышал.
+// нагрузка (трение, вес) измерению не мешает: сравниваются два участка с разным током, и она
+// вычитается; нужно только, чтобы ток толчка её превышал. При повторе второй участок идёт не
+// без тока, а на половине тока толчка: трение оси уже известно как большое (прошлый ток её не
+// сдвинул), без тока вал встал бы за миллисекунды и на прямую не хватило бы отсчётов.
 inline constexpr float IDENT_I_FRAC     = 0.15f;
 inline constexpr float IDENT_I_FRAC_MAX = 0.6f;
 
@@ -248,6 +251,8 @@ struct Ctl {
     // не разогнался (трение или нагрузка собранной оси) — тогда Tune повторяет с большим током.
     float              ident_frac  = ctl::IDENT_I_FRAC;
     bool               ident_stuck = false;
+    // Ход для TestReq::ret, шаги входа со знаком (без Dir invert: в осях мотора). Задаёт фон.
+    int32_t            ret_steps = 0;
     Vec2               ident_cog{};
 
     // pwm_ar — действующий период таймера ШИМ (частота меняется только при перезагрузке).
@@ -300,12 +305,13 @@ private:
     float    init_sa_ = 0.0f, init_sb_ = 0.0f;
     float    open_i_ = 0.0f;
     bool     resync_ = false; // следующий период: задание — в текущее положение
+    bool     ret_run_ = false; // идёт ход TestReq::ret
     float      step_age_ = 0.0f; // доля периода от последнего фронта STEP до замера
     int32_t    bus_rem_  = 0;    // XRbus: остаток задания мельче 1/sub шага, 1/256 шага
     StepInterp step_in_;         // шаги со входа, достроенные по времени
     int32_t    test_sub_ = 0;    // дробная часть шага тестового генератора, выданная в задание, 1/sub шага
     float    vbus_raw_ = 0.0f, vbus_slope_ = 0.0f;
-    // Прямая w(t) по отсчётам: наклон — ускорение; заодно средний ток.
+    // Прямая w(t) по отсчётам: наклон — ускорение; заодно средний ток. Она же — прямая y(x).
     struct Fit {
         float    st, sw, stt, stw, si;
         uint32_t n;
@@ -316,15 +322,45 @@ private:
             return d > 0.0f ? (nn * stw - st * sw) / d : 0.0f;
         }
         constexpr float mean_i() const { return n ? si / static_cast<float>(n) : 0.0f; }
+        // Центрированные суммы: Σ(t − t̄)² и Σ(t − t̄)(w − w̄) — чтобы сложить наклоны двух участков.
+        constexpr float sxx() const { return n ? stt - st * st / static_cast<float>(n) : 0.0f; }
+        constexpr float sxy() const { return n ? stw - st * sw / static_cast<float>(n) : 0.0f; }
+    };
+    // Участок замера Tune: скорость по времени вместе с путём W = ∫w dt. Модель участка —
+    // dw/dt = α − b·w (b — рост трения со скоростью, общий для участков), то есть
+    // w = c + α·t − b·W: α и b находятся по обоим участкам сразу (ident_solve_).
+    struct FitV {
+        Fit   f;
+        float sW, stW, sWW, sWw;
+        constexpr void add(float t, float w, float i, float W)
+        {
+            f.add(t, w, i);
+            sW += W; stW += t * W; sWW += W * W; sWw += W * w;
+        }
+        // Центрированные суммы и остатки W и w после вычета прямой по t.
+        struct Red {
+            float stt, stw, stW, rWW, rWw;
+        };
+        constexpr Red reduce() const
+        {
+            const float n = static_cast<float>(f.n);
+            if (f.n == 0)
+                return {};
+            const float stt = f.stt - f.st * f.st / n, stw = f.stw - f.st * f.sw / n, sTW = stW - f.st * sW / n;
+            if (!(stt > 0.0f))
+                return {};
+            return { stt, stw, sTW, sWW - sW * sW / n - sTW * sTW / stt, sWw - sW * f.sw / n - sTW * stw / stt };
+        }
     };
     struct {
         uint8_t  phase;
         uint32_t t;            // периодов в текущей фазе
         uint32_t push;         // длительность толчка, периоды
         float    w0, wp;       // скорость в начале и в конце толчка
-        Fit      a, b;         // толчок током и выбег без тока
-        float    psi;          // сумма отсчётов потокосцепления на выбеге
-        uint32_t psi_n;
+        FitV     a, b;         // толчок током и выбег (без тока либо на половинном токе)
+        Fit      e, f;         // те же участки: напряжение q от скорости (наклон — потокосцепление)
+        float    W;            // путь от начала толчка, обороты
+        FitV::Red ra, rb;      // промежуточные итоги участков (считаются по одному за период)
     } id_{};
     struct {
         Angle   phi;       // 4·θэл на прошлом периоде
