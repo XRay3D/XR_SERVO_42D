@@ -4,8 +4,8 @@
 обычным GRBL, а оси — узлы шины XRbus (`doc/xrbus.md`), а не шаговые драйверы. Плата и выводы —
 `doc/bridge_gd32f303.md`.
 
-**Лицензия.** Ядро grblHAL — GPL-3.0. Оно в проекте не лежит (берётся из
-`~/tools/grblhal/core`), но прошивка `xr_grbl` с ним связывается, поэтому `master/grbl/` и
+**Лицензия.** Ядро grblHAL — GPL-3.0. Оно в проекте не лежит (его скачивает
+CMake при сборке), но прошивка `xr_grbl` с ним связывается, поэтому `master/grbl/` и
 собранная `xr_grbl` распространяются под GPL-3.0. Прошивка приводов и испытательный мастер
 `xr_master` с ядром не связываются.
 
@@ -149,12 +149,13 @@
 ## Сборка и запись
 
 ```sh
-git clone https://github.com/grblHAL/core ~/tools/grblhal/core   # один раз; проверено на bf39ad25
 cd master && cmake --preset master && cmake --build --preset master   # xr_master и xr_grbl
 ELF=~/build/servo42d-fw/master/xr_grbl.elf sh tools/flash_master.sh   # из корня проекта
 ```
 
-Без каталога ядра цель `xr_grbl` просто не собирается. Flash 212 КБ из 1 МБ, ОЗУ 34 КБ и куча.
+Ядро скачивает CMake (FetchContent) в каталог сборки, ревизия `bf39ad25` закреплена в
+`master/CMakeLists.txt`. Свой каталог ядра — `-DGRBLHAL_CORE=путь`; без `xr_grbl` и без сети —
+`-DXR_GRBL=OFF`. Flash 212 КБ из 1 МБ, ОЗУ 34 КБ и куча.
 Вернуть испытательный мастер — `sh tools/flash_master.sh` (по умолчанию пишет `xr_master`);
 команды `tools/xrmaster.py` (кроме `ports`) работают только с ним.
 

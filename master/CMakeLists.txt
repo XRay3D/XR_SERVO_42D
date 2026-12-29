@@ -65,11 +65,21 @@ add_custom_command(TARGET xr_master.elf POST_BUILD
 
 # ---------------------------------------------------------------------------------------------
 # grblHAL на том же мосту (doc/grblhal_bridge.md): G-код-контроллер, оси — узлы XRbus.
-# Ядро grblHAL (GPL-3.0) в проекте не лежит: git clone https://github.com/grblHAL/core в
-# ~/tools/grblhal/core (или -DGRBLHAL_CORE=путь). Собранная прошивка xr_grbl — под GPL-3.0.
-set(GRBLHAL_CORE "$ENV{HOME}/tools/grblhal/core" CACHE PATH "Ядро grblHAL (github.com/grblHAL/core)")
-if(EXISTS ${GRBLHAL_CORE}/grbllib.c)
-    add_subdirectory(${GRBLHAL_CORE} ${CMAKE_BINARY_DIR}/grblhal-core)
+# Ядро grblHAL (GPL-3.0) в проекте не лежит: при первой настройке его скачивает FetchContent в
+# каталог сборки, ревизия закреплена. Собранная прошивка xr_grbl — под GPL-3.0.
+#   -DGRBLHAL_CORE=путь — взять ядро из своего каталога, ничего не скачивая;
+#   -DXR_GRBL=OFF       — не собирать xr_grbl (сеть не нужна).
+option(XR_GRBL "Собирать xr_grbl (grblHAL на мосту)" ON)
+set(GRBLHAL_CORE "" CACHE PATH "Свой каталог ядра grblHAL; пусто — скачать")
+if(XR_GRBL)
+    include(FetchContent)
+    if(GRBLHAL_CORE)
+        set(FETCHCONTENT_SOURCE_DIR_GRBLHAL_CORE "${GRBLHAL_CORE}")
+    endif()
+    FetchContent_Declare(grblhal_core
+        GIT_REPOSITORY https://github.com/grblHAL/core.git
+        GIT_TAG bf39ad25b71159b59b8ad602e3c36f0767b57b48)
+    FetchContent_MakeAvailable(grblhal_core)
     get_target_property(GRBL_SRC grbl INTERFACE_SOURCES)
     set_source_files_properties(${GRBL_SRC} PROPERTIES COMPILE_OPTIONS "-w")
 
@@ -89,7 +99,7 @@ if(EXISTS ${GRBLHAL_CORE}/grbllib.c)
         ${GD_SRC}
     )
     target_link_libraries(xr_grbl.elf PRIVATE grbl m)
-    target_include_directories(xr_grbl.elf PRIVATE src grbl ${ROOT}/src ${GRBLHAL_CORE})
+    target_include_directories(xr_grbl.elf PRIVATE src grbl ${ROOT}/src ${grblhal_core_SOURCE_DIR})
     target_include_directories(xr_grbl.elf SYSTEM PRIVATE
         ${GD}/cmsis ${GD}/spl/inc ${GD}/usbd/inc ${ROOT}/vendor/cmsis)
     target_compile_definitions(xr_grbl.elf PRIVATE GD32F30X_XD HXTAL_VALUE=25000000U)
@@ -105,6 +115,4 @@ if(EXISTS ${GRBLHAL_CORE}/grbllib.c)
         COMMAND ${CMAKE_OBJCOPY} -O binary xr_grbl.elf xr_grbl.bin
         COMMAND ${CMAKE_OBJCOPY} -O ihex   xr_grbl.elf xr_grbl.hex
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-else()
-    message(STATUS "Ядро grblHAL не найдено (${GRBLHAL_CORE}) — цель xr_grbl не собирается")
 endif()
