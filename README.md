@@ -130,11 +130,12 @@ ELF=~/build/servo42d-fw/master/xr_grbl.elf sh tools/flash_master.sh
 | [doc/bringup.md](doc/bringup.md) | Первый запуск на плате и журнал проверок |
 | [doc/research/](doc/research/) | Разбор схемы платы и обоснование решений |
 
-## Лицензии
+## Лицензия
 
-- `master/grbl/` и собранная `xr_grbl` — GPL-3.0 или новее: они связываются с ядром grblHAL.
+Проект распространяется на условиях [GPL-3.0](LICENSE), без каких-либо гарантий. Исключения:
+
+- `master/grbl/` — GPL-3.0 или, по вашему выбору, новее;
 - `vendor/` — заголовки и библиотеки Nations, GigaDevice и ARM (CMSIS) на условиях, указанных в
   самих файлах.
-- Для остального кода лицензия пока не выбрана.
 
 Проект не связан с Makerbase.
