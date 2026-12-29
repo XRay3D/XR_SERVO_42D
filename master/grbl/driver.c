@@ -12,8 +12,12 @@
 */
 #include "hal.h"
 #include "nvs_buffer.h"
+#include "gcode.h"
+#include "machine_limits.h"
+#include "planner.h"
 #include "protocol.h"
 #include "state_machine.h"
+#include "stepper.h"
 #include "system.h"
 
 #include "gd32f30x.h"
@@ -22,6 +26,8 @@
 
 #include "xr_port.h"
 
+#include <math.h>
+#include <stddef.h>
 #include <string.h>
 
 // Виртуальных шагов на оборот вала. Между шагами положение достраивается по времени, так что
@@ -86,27 +92,55 @@ static enqueue_realtime_command_ptr enqueue_realtime_command = protocol_enqueue_
 static volatile bool fault_latch;
 static uint32_t fault_holdoff; // до этого момента (мс) новые аварии не запоминаются
 
+static void overload_clear (void);
+
 static bool usb_rt_filter (uint8_t c)
 {
     if(c == CMD_RESET && fault_latch) {
         xr_axes_rearm();
         fault_holdoff = xr_millis() + FAULT_HOLDOFF_MS;
         fault_latch = false;
+        overload_clear();
     }
 
     return enqueue_realtime_command(c);
 }
 
 // Байты с USB — в буфер GRBL; команды реального времени (?, !, ~, Ctrl-X…) исполняются сразу.
+//
+// Пока держится авария (мотора, шины, перегрузка) или критическая тревога ядра (пределы), строки
+// G-кода отбрасываются и остаются БЕЗ ОТВЕТА — как у классического GRBL, который при такой
+// тревоге до сброса не отвечает вовсе. Ядро grblHAL на каждую строку отвечает error:9, и
+// отправитель, которому велено ошибки пропускать (Candle: «Игнорировать ошибки при отправке
+// файла»), прогоняет программу до конца (23.12.2026). Без ответа он встаёт: буфер «занят».
+// Строки, начинающиеся с «$» ($X, $XR, $XRLOG…), проходят как обычно.
 static void usb_pump (void)
 {
+    static bool line_start = true, line_cmd, line_drop;
     int c;
 
     xr_poll();
     while(((rx.head + 1u) & (RX_SIZE - 1u)) != rx.tail && (c = xr_usb_getc()) >= 0) {
-        if(!usb_rt_filter((uint8_t)c)) {
+        if(usb_rt_filter((uint8_t)c))
+            continue;
+
+        const bool eol = c == ASCII_LF || c == ASCII_CR;
+        if(!eol) {
+            if(line_start && c != ' ') {
+                line_start = false;
+                line_cmd = c == '$';
+            }
+            // Строка могла начаться до аварии — её остаток тоже не нужен.
+            if(!line_start && !line_cmd && (fault_latch || sys.blocking_event))
+                line_drop = true;
+        }
+        if(!line_drop) {
             rx.data[rx.head] = (uint8_t)c;
             rx.head = (uint16_t)((rx.head + 1u) & (RX_SIZE - 1u));
+        }
+        if(eol) {
+            line_start = true;
+            line_cmd = line_drop = false;
         }
     }
 }
@@ -223,14 +257,25 @@ static const io_stream_t *usb_stream (void)
 
 // $450 — пускать цикл шины при включении; $451…$453 — шаг винта осей X, Y, Z, мм на оборот вала;
 // $454 — оси, у которых хоминг идёт по мотору (в упор), а не по концевику; $455 — порог ошибки
-// слежения для него, градусы вала; $456 — сколько миллисекунд вал должен простоять с такой ошибкой.
+// слежения для него, градусы вала; $456 — сколько миллисекунд вал должен простоять с такой ошибкой;
+// $457 — оси, у которых точка хоминга — верх машинных координат (длина хода), а ноль — у
+// противоположного края; $458 — оси с защитой от перегрузки в движении, $459 — на сколько
+// миллиметров отходить назад по траектории при её срабатывании.
 typedef struct {
     float mm_per_rev[N_AXIS];
     uint8_t autostart;
     uint8_t home_by_motor;
     float stall_deg;
     float stall_ms;
+    uint8_t home_at_max;
+    uint8_t overload_axes;
+    float retract_mm;
 } xr_settings_t;
+
+// Размер прежнего набора настроек (до $458, $459): сохранённые им данные читаются как есть,
+// новые поля получают значения по умолчанию.
+#define XR_SETTINGS_V1_SIZE 28u
+_Static_assert(offsetof(xr_settings_t, retract_mm) == XR_SETTINGS_V1_SIZE, "xr_settings_t layout");
 
 static xr_settings_t xr_settings;
 
@@ -300,6 +345,7 @@ static void vaxis_now (unsigned axis, double *pos, double *vel)
 
 typedef struct {
     uint32_t n;            // циклов подряд с ошибкой выше порога
+    int sign;              // знак ошибки на этом отрезке (защита от перегрузки следит в обе стороны)
     double node0, target0; // положение вала и задание в начале этого отрезка, обороты
 } stall_t;
 
@@ -312,8 +358,8 @@ static uint32_t stall_cycles = 40;   // столько циклов подряд
 static stall_t stall[N_AXIS];
 
 // Журнал поиска упора (команда $XRLOG): последние события — срабатывание (T), отказ «вал ещё
-// идёт» (M) и отпускание (R) — с положением вала, ошибкой и ходом вала и задания за время
-// наблюдения, обороты.
+// идёт» (M) и отпускание (R) при хоминге, перегрузка в движении (O) и отказ «ось отстала, но
+// идёт» (N) — с положением вала, ошибкой и ходом вала и задания за время наблюдения, обороты.
 typedef struct {
     uint32_t ms;
     char what;
@@ -337,6 +383,75 @@ static void stall_note (char what, unsigned axis, double node, double err, doubl
     e->moved = (float)moved;
     e->asked = (float)asked;
     stall_log_n++;
+}
+
+// ---- Перегрузка в движении ($458, $459). Тот же признак, что у упора при хоминге (ошибка
+// слежения держится, вал стоит, задание уходит), но в обычном движении и в обе стороны: ось во
+// что-то упёрлась. Тогда: задание упёршейся оси сразу подтягивается к валу (мотор перестаёт
+// давить), движение обрывается тревогой («авария мотора»), и все оси отходят назад по
+// пройденной траектории на $459 мм. Координаты GRBL после этого верны — хоминг не нужен.
+//
+// Траектория — «крошки»: положения осей в виртуальных шагах через каждые HIST_STEP_MM пути.
+#define HIST_N        64u
+#define HIST_STEP_MM  0.02f
+#define OVL_RATE_MM_S 5.0f   // скорость отхода по траектории
+// Признак строже, чем при хоминге: там ось идёт в упор ровно и медленно, а в работе ось с тугим
+// ходом на разворотах мелких дуг отстаёт и догоняет. 23.12.2026 ось Y остановила программу, пройдя
+// за 20 мс треть хода задания (0,0043 из 0,0133 оборота, ошибка 4,4°); настоящий упор — вал стоит
+// (X в упор: 0,0001 из 0,0243; Z в стол: 0,0003 из 0,0814).
+#define OVL_MOVE_SHARE 0.1   // вал прошёл не больше этой доли хода задания…
+#define OVL_ASKED_MIN  0.02  // …а задание ушло не меньше чем на столько, обороты
+
+typedef enum { OVL_IDLE = 0, OVL_HIT, OVL_RETRACT, OVL_DONE } ovl_state_t;
+
+static int32_t hist[HIST_N][N_AXIS];
+static volatile uint32_t hist_n;      // записано крошек всего (кольцо — последние HIST_N)
+static int32_t hist_last[N_AXIS];
+static uint32_t hist_t;               // такты ядра: когда смотрели в прошлый раз
+static float mm_per_count[N_AXIS];    // миллиметров на виртуальный шаг
+
+static volatile ovl_state_t ovl_state;
+static volatile uint8_t ovl_axis;     // на какой оси сработало (бит)
+static double ovl_shift[N_AXIS];      // на сколько задание подтянуто к валу, обороты
+
+// Раз в цикл шины: если путь от прошлой крошки набрался — новая.
+static void hist_record (void)
+{
+    int32_t c[N_AXIS];
+    float d2 = 0.0f;
+
+    for(unsigned i = 0; i < N_AXIS; i++) {
+        c[i] = vaxis[i].count;
+        const float d = (float)(c[i] - hist_last[i]) * mm_per_count[i];
+        d2 += d * d;
+    }
+    if(d2 >= HIST_STEP_MM * HIST_STEP_MM) {
+        int32_t *h = hist[hist_n % HIST_N];
+        for(unsigned i = 0; i < N_AXIS; i++)
+            h[i] = hist_last[i] = c[i];
+        hist_n++;
+    }
+}
+
+// ---- Привязка машинных координат к энкодерам. После хоминга для каждой оси запоминается, где
+// по счёту узла (положение вала, обороты; узел считает обороты, пока включено его питание) лежит
+// машинный ноль. Дальше координата оси — это положение вала относительно этой точки, а не счёт
+// выданных шагов: после аварии, обрыва движения, выключения моторов и отвода оси рукой координаты
+// GRBL берутся из энкодеров, хоминг заново не нужен. Привязка живёт до выключения питания
+// привода или моста: узел, пропавший с шины дольше REF_GONE_MS (перезапуск привода — не меньше
+// 400 мс окна загрузчика), или останов цикла шины её снимают, и ось снова требует хоминга.
+#define REF_GONE_MS 150u
+#define REF_POLL_MS 20u
+
+static volatile uint8_t ref_valid;  // оси с привязкой
+static volatile uint8_t ref_lost;   // привязка только что снята — сообщить
+static double ref_zero[N_AXIS];     // положение вала в машинном нуле, обороты
+static int8_t ref_sign[N_AXIS];     // знак «шаг GRBL → вал» ($3) на момент привязки
+static uint32_t ref_seen[N_AXIS];   // мс: когда узел последний раз был на связи
+
+static inline int32_t axis_sign (unsigned axis)
+{
+    return (settings.steppers.dir_invert.mask >> axis) & 1u ? -1 : 1;
 }
 
 static void source_get (unsigned axis, double *pos, double *vel, double node_pos, double err)
@@ -380,6 +495,38 @@ static void source_get (unsigned axis, double *pos, double *vel, double node_pos
                 }
             } else
                 stall[axis].n = 0;
+        } else if(stall_armed == 0 && ovl_state == OVL_IDLE) {
+            // Крошки пути — раз в цикл шины (первый вызов цикла), пока идёт обычная работа.
+            const uint32_t now = xr_cycles();
+            if(now - hist_t > XR_CPU_HZ / 4000u) {
+                hist_t = now;
+                hist_record();
+            }
+            if((xr_settings.overload_axes & bit) && (err > stall_threshold || err < -stall_threshold)) {
+                stall_t *st = &stall[axis];
+                const int sign = err > 0.0 ? 1 : -1;
+                if(st->n == 0 || st->sign != sign) {
+                    st->n = 0;
+                    st->sign = sign;
+                    st->node0 = node_pos;
+                    st->target0 = *pos;
+                }
+                const double asked = *pos > st->target0 ? *pos - st->target0 : st->target0 - *pos;
+                if(++st->n >= stall_cycles && asked >= OVL_ASKED_MIN) {
+                    const double moved = node_pos > st->node0 ? node_pos - st->node0 : st->node0 - node_pos;
+                    st->n = 0;
+                    if(moved <= OVL_MOVE_SHARE * asked + STALL_MOVE_EPS) {
+                        a->offset -= err;
+                        *pos -= err;
+                        ovl_shift[axis] -= err;
+                        ovl_axis = bit;
+                        ovl_state = OVL_HIT;
+                        stall_note('O', axis, node_pos, err, moved, asked);
+                    } else
+                        stall_note('N', axis, node_pos, err, moved, asked);
+                }
+            } else
+                stall[axis].n = 0;
         }
     }
 }
@@ -395,11 +542,20 @@ static void source_sync (unsigned axis, double node_pos)
 
 static const xr_source_t source = { source_get, source_sync };
 
+// Пока идёт отход после перегрузки, узлы остаются включёнными: ядро при тревоге снимает питание
+// с моторов (сразу или через $1 миллисекунд) — его просьба запоминается и исполняется после отхода.
+static volatile bool ena_deferred;
+static volatile uint8_t ena_wanted;
+
 static void stepperEnable (axes_signals_t enable, bool hold)
 {
     (void)hold;
     // Биты — «включить ось»; инверсия $4 относится к уровню на выводе, которого здесь нет.
-    xr_axes_enable((uint8_t)enable.mask);
+    if(ovl_state == OVL_HIT || ovl_state == OVL_RETRACT) {
+        ena_wanted = (uint8_t)enable.mask;
+        ena_deferred = true;
+    } else
+        xr_axes_enable((uint8_t)enable.mask);
 }
 
 static void stepperCyclesPerTick (uint32_t cycles_per_tick)
@@ -496,6 +652,7 @@ static bool limits_hard; // жёсткие пределы включены ($21)
 static void limitsEnable (bool on, axes_signals_t homing_cycle)
 {
     limits_hard = on && homing_cycle.mask == 0;
+    ref_valid &= (uint8_t)~homing_cycle.mask; // эти оси привязываются заново
 
     const uint8_t arm = (uint8_t)(homing_cycle.mask & xr_settings.home_by_motor);
     if(arm == 0)
@@ -590,16 +747,272 @@ static bool nvs_read (uint8_t *dest)
 
 static bool nvs_write (uint8_t *source)
 {
-    return xr_nvs_write(source, hal.nvs.size);
+    const bool ok = xr_nvs_write(source, hal.nvs.size);
+
+    // На время записи цикл шины стоял — для привязки осей это не пропажа узлов.
+    for(unsigned i = 0; i < N_AXIS; i++)
+        ref_seen[i] = xr_millis();
+
+    return ok;
 }
 
 // Фон GRBL: USB (в том числе команды реального времени, пока ядро занято), прозрачный порт,
 // аварии узлов.
 static on_execute_realtime_ptr on_execute_realtime;
 
+// ---- Отход по траектории после перегрузки: главный цикл, когда движение уже оборвано.
+
+static struct {
+    uint32_t t0;                 // мс: начало отхода
+    unsigned n;                  // точек пути: pts[0] — где встали, дальше — крошки назад
+    float total;                 // длина отхода, мм
+    float dist[HIST_N + 1];      // путь от pts[0] до точки, мм
+    int32_t pts[HIST_N + 1][N_AXIS];
+} retr;
+
+static void vaxis_put (const int32_t *c)
+{
+    __disable_irq();
+    for(unsigned i = 0; i < N_AXIS; i++) {
+        vaxis[i].count = c[i];
+        vaxis[i].interval = 0;
+    }
+    __enable_irq();
+}
+
+// Путь назад: от текущей точки по крошкам, пока не наберётся $459 мм (последний кусок обрезается).
+static void overload_begin (void)
+{
+    const float want = xr_settings.retract_mm;
+    const uint32_t have = hist_n < HIST_N ? hist_n : HIST_N;
+    float cum = 0.0f;
+
+    for(unsigned i = 0; i < N_AXIS; i++)
+        retr.pts[0][i] = vaxis[i].count;
+    retr.dist[0] = 0.0f;
+    retr.n = 1;
+
+    for(uint32_t k = 0; k < have && cum < want; k++) {
+        const int32_t *h = hist[(hist_n - 1u - k) % HIST_N], *prev = retr.pts[retr.n - 1];
+        float d2 = 0.0f;
+        for(unsigned i = 0; i < N_AXIS; i++) {
+            const float d = (float)(h[i] - prev[i]) * mm_per_count[i];
+            d2 += d * d;
+        }
+        const float d = sqrtf(d2);
+        if(d <= 0.0f)
+            continue;
+        const float f = cum + d > want ? (want - cum) / d : 1.0f;
+        for(unsigned i = 0; i < N_AXIS; i++)
+            retr.pts[retr.n][i] = prev[i] + (int32_t)lroundf(f * (float)(h[i] - prev[i]));
+        cum += f * d;
+        retr.dist[retr.n++] = cum;
+    }
+    retr.total = cum;
+    retr.t0 = xr_millis();
+}
+
+// Конец отхода: координаты GRBL — к тому, где оси стоят на самом деле (отход и подтяжка задания
+// к валу), чтобы после разблокировки не нужен был хоминг.
+static void overload_finish (const int32_t *end)
+{
+    for(unsigned i = 0; i < N_AXIS; i++) {
+        const int32_t grbl = (settings.steppers.dir_invert.mask >> i) & 1u ? -1 : 1;
+        const int32_t n = (int32_t)lround(ovl_shift[i] * (double)XR_STEPS_PER_REV);
+
+        // Подтяжка лежала в сдвиге оси — перенести её в счёт шагов: задание при этом не меняется.
+        const double d = (double)n / (double)XR_STEPS_PER_REV;
+        __disable_irq();
+        vaxis[i].count = end[i] + n;
+        vaxis[i].offset -= d;
+        vaxis[i].interval = 0;
+        __enable_irq();
+        ovl_shift[i] = 0.0;
+
+        sys.position[i] += (end[i] + n - retr.pts[0][i]) * grbl;
+        hist_last[i] = end[i] + n;
+    }
+    hist_n = 0;
+    sync_position();
+    ovl_state = OVL_DONE;
+
+    if(ena_deferred) {
+        ena_deferred = false;
+        xr_axes_enable(ena_wanted);
+    }
+}
+
+static void overload_poll (void)
+{
+    if(ovl_state == OVL_HIT) {
+        if(!fault_latch) {
+            fault_latch = true;
+            hal.control.interrupt_callback(systemGetState()); // обрывает движение, тревога
+            report_message("XRbus: axis overload, backing off", Message_Warning);
+        }
+        // Отходить — когда ядро уже остановило шаги.
+        if(state_get() & (STATE_ALARM|STATE_ESTOP)) {
+            overload_begin();
+            ovl_state = OVL_RETRACT;
+        }
+    } else if(ovl_state == OVL_RETRACT) {
+        const float s = OVL_RATE_MM_S * (float)(xr_millis() - retr.t0) * 1e-3f;
+        if(s >= retr.total || retr.n < 2)
+            overload_finish(retr.pts[retr.n - 1]);
+        else {
+            unsigned j = 0;
+            while(j + 2 < retr.n && retr.dist[j + 1] <= s)
+                j++;
+            const float f = (s - retr.dist[j]) / (retr.dist[j + 1] - retr.dist[j]);
+            int32_t c[N_AXIS];
+            for(unsigned i = 0; i < N_AXIS; i++)
+                c[i] = retr.pts[j][i] + (int32_t)lroundf(f * (float)(retr.pts[j + 1][i] - retr.pts[j][i]));
+            vaxis_put(c);
+        }
+    }
+}
+
+// Сброс GRBL: событие снято; недоделанный отход закрывается там, где оси сейчас.
+static void overload_clear (void)
+{
+    if(ovl_state == OVL_HIT || ovl_state == OVL_RETRACT) {
+        int32_t c[N_AXIS];
+        for(unsigned i = 0; i < N_AXIS; i++) {
+            c[i] = vaxis[i].count;
+            if(ovl_state == OVL_HIT) // отход ещё не начинался: точка отсчёта — текущая
+                retr.pts[0][i] = c[i];
+        }
+        overload_finish(c);
+    }
+    if(ovl_state == OVL_DONE)
+        ovl_state = OVL_IDLE;
+}
+
+// ---- Привязка к энкодерам: главный цикл.
+
+static void ref_drop (unsigned axis)
+{
+    const uint8_t bit = (uint8_t)(1u << axis);
+
+    ref_valid &= (uint8_t)~bit;
+    if(sys.homed.mask & bit) {
+        sys.homed.mask &= (uint8_t)~bit;
+        ref_lost |= bit;
+    }
+}
+
+// Запомнить привязку оси: где сейчас задание оси по счёту узла и какая у неё координата GRBL.
+static void ref_take (unsigned axis)
+{
+    const int32_t g = axis_sign(axis);
+
+    __disable_irq();
+    const int32_t c = vaxis[axis].count;
+    const double off = vaxis[axis].offset;
+    __enable_irq();
+    const double target = (double)c / (double)XR_STEPS_PER_REV + off;
+
+    ref_zero[axis] = target - (double)(g * sys.position[axis]) / (double)XR_STEPS_PER_REV;
+    ref_sign[axis] = (int8_t)g;
+    ref_seen[axis] = xr_millis();
+    ref_valid |= (uint8_t)(1u << axis);
+}
+
+static void ref_poll (sys_state_t state)
+{
+    static uint32_t t_poll;
+    const uint32_t now = xr_millis();
+
+    if(now - t_poll < REF_POLL_MS)
+        return;
+    t_poll = now;
+
+    // Узел пропал надолго (перезапуск привода, останов цикла) либо сменили $3 — привязки нет.
+    const uint8_t here = xr_axes_present();
+    for(unsigned i = 0; i < N_AXIS; i++) {
+        if(!((ref_valid >> i) & 1u))
+            continue;
+        if((here >> i) & 1u)
+            ref_seen[i] = now;
+        else if(now - ref_seen[i] > REF_GONE_MS)
+            ref_drop(i);
+        if(ref_sign[i] != axis_sign(i))
+            ref_drop(i);
+    }
+    if(ref_lost && (state == STATE_IDLE || (state & (STATE_ALARM|STATE_ESTOP)))) {
+        ref_lost = 0;
+        report_message("XRbus: axis position reference lost, home again", Message_Warning);
+        if(state == STATE_IDLE && limits_homing_required()) {
+            system_raise_alarm(Alarm_HomingRequired);
+            grbl.report.feedback_message(Message_HomingCycleRequired);
+        }
+    }
+
+    // Координаты из энкодеров — когда ядро не двигает оси и в очереди ничего нет. У включённой
+    // оси задание стоит, и пересчёт ничего не меняет (кроме подтяжки задания к валу после
+    // перегрузки); у выключенной задание идёт за валом — координата идёт за ним.
+    // В тревоге очередь планировщика не смотрим: при аварии мотора ядро чистит её только при
+    // сбросе, а до него ось как раз и отводят рукой.
+    const bool alarm = (state & (STATE_ALARM|STATE_ESTOP)) != 0;
+    if(!(alarm || state == STATE_IDLE) || stall_armed || ovl_state == OVL_HIT || ovl_state == OVL_RETRACT ||
+        st_is_stepping() || (!alarm && plan_get_current_block() != NULL))
+        return;
+
+    bool changed = false;
+    for(unsigned i = 0; i < N_AXIS; i++) {
+        if(!((ref_valid >> i) & 1u))
+            continue;
+        const int32_t g = ref_sign[i];
+
+        // Прерывания запрещены только на копирование: расчёт в double (программный) под
+        // запретом занимал десятки микросекунд и сбивал приём ответа первого узла (23.12.2026:
+        // пропуск раз в REF_POLL_MS).
+        __disable_irq();
+        const int32_t c = vaxis[i].count;
+        const double off = vaxis[i].offset;
+        __enable_irq();
+
+        const double target = (double)c / (double)XR_STEPS_PER_REV + off;
+        const int32_t p = (int32_t)lround((double)g * (target - ref_zero[i]) * (double)XR_STEPS_PER_REV);
+        const int32_t n = p - sys.position[i];
+        if(n != 0) {
+            // Задание оси не меняется: сдвиг уходит из поправки в счёт шагов. Поправка могла
+            // смениться после копирования (выключенную ось ведёт цикл шины) — правка относительная.
+            const double d = (double)(g * n) / (double)XR_STEPS_PER_REV;
+            __disable_irq();
+            vaxis[i].count += g * n;
+            vaxis[i].offset -= d;
+            vaxis[i].interval = 0;
+            if(n > 2 || n < -2)
+                hist_n = 0; // ось переставлена — прежний путь для отхода не годится
+            hist_last[i] = vaxis[i].count;
+            __enable_irq();
+            sys.position[i] = p;
+            changed = true;
+        }
+    }
+    if(changed)
+        sync_position();
+}
+
+// Сброс ядра посреди движения: оно считает положение потерянным и снимает признак хоминга. С
+// привязкой к энкодерам положение не теряется — признак остаётся.
+static on_reset_ptr on_reset;
+
+static void xr_reset (void)
+{
+    if(sys.position_lost && sys.homed.mask && (sys.homed.mask & (uint8_t)~ref_valid) == 0)
+        sys.position_lost = false;
+
+    if(on_reset)
+        on_reset();
+}
+
 static void xr_realtime (sys_state_t state)
 {
     usb_pump();
+    overload_poll();
+    ref_poll(state);
 
     // Концевики на выводах прерываний не дают — опрос: сработал при включённых жёстких пределах
     // — сообщить ядру.
@@ -628,14 +1041,22 @@ static void xr_realtime (sys_state_t state)
 #define XR_MM_PER_REV_DEFAULT 4.0f
 #define XR_STALL_DEG_DEFAULT  1.5f
 #define XR_STALL_MS_DEFAULT   20.0f
+#define XR_RETRACT_MM_DEFAULT 0.5f
 
 static nvs_address_t xr_nvs_address;
 
 static void xr_apply_steps (void)
 {
     for(unsigned i = 0; i < N_AXIS; i++)
-        if(xr_settings.mm_per_rev[i] > 0.0f)
+        if(xr_settings.mm_per_rev[i] > 0.0f) {
             settings.axis[i].steps_per_mm = (float)XR_STEPS_PER_REV / xr_settings.mm_per_rev[i];
+            mm_per_count[i] = xr_settings.mm_per_rev[i] / (float)XR_STEPS_PER_REV;
+        }
+    // Порог и время упора нужны и защите от перегрузки, не только хомингу.
+    stall_threshold = (double)xr_settings.stall_deg / 360.0;
+    stall_cycles = (uint32_t)(xr_settings.stall_ms / STALL_CYCLE_MS);
+    if(stall_cycles < 2)
+        stall_cycles = 2;
 }
 
 static const setting_detail_t xr_setting_list[] = {
@@ -645,7 +1066,10 @@ static const setting_detail_t xr_setting_list[] = {
     { Setting_UserDefined_3, Group_General, "Z-axis screw lead", "mm/rev", Format_Decimal, "###0.0###", "0.01", "1000", Setting_NonCore, &xr_settings.mm_per_rev[2] },
     { Setting_UserDefined_4, Group_Homing, "Home by motor stall", NULL, Format_AxisMask, NULL, NULL, NULL, Setting_NonCore, &xr_settings.home_by_motor },
     { Setting_UserDefined_5, Group_Homing, "Motor stall threshold", "deg", Format_Decimal, "#0.0#", "0.2", "20.0", Setting_NonCore, &xr_settings.stall_deg },
-    { Setting_UserDefined_6, Group_Homing, "Motor stall time", "ms", Format_Decimal, "##0.0", "1", "200", Setting_NonCore, &xr_settings.stall_ms }
+    { Setting_UserDefined_6, Group_Homing, "Motor stall time", "ms", Format_Decimal, "##0.0", "1", "200", Setting_NonCore, &xr_settings.stall_ms },
+    { Setting_UserDefined_7, Group_Homing, "Home position at max travel", NULL, Format_AxisMask, NULL, NULL, NULL, Setting_NonCore, &xr_settings.home_at_max },
+    { Setting_UserDefined_8, Group_General, "Overload protection", NULL, Format_AxisMask, NULL, NULL, NULL, Setting_NonCore, &xr_settings.overload_axes },
+    { Setting_UserDefined_9, Group_General, "Overload retract", "mm", Format_Decimal, "#0.0#", "0", "1.2", Setting_NonCore, &xr_settings.retract_mm }
 };
 
 static const setting_descr_t xr_setting_descr[] = {
@@ -655,7 +1079,10 @@ static const setting_descr_t xr_setting_descr[] = {
     { Setting_UserDefined_3, "Travel per motor revolution. Steps/mm ($102) is derived from it: 3200 / lead." },
     { Setting_UserDefined_4, "Axes homed without a switch: the axis runs into its hard stop and the stop is found by the drive following error. Other axes use the limit switch inputs (X - B13, Y - B14, Z - B0, closing to ground)." },
     { Setting_UserDefined_5, "Following error of the motor shaft that counts as the hard stop. Must be above the error in normal motion and below the drive's own Err limit (3.6 deg by default)." },
-    { Setting_UserDefined_6, "How long the shaft must stand still with the error above the threshold to count as the hard stop. Longer than the axis takes to break away from standstill (stiction); the motor pushes on the stop for this time." }
+    { Setting_UserDefined_6, "How long the shaft must stand still with the error above the threshold to count as the hard stop. Longer than the axis takes to break away from standstill (stiction); the motor pushes on the stop for this time." },
+    { Setting_UserDefined_7, "Axes whose home position gets the machine coordinate of max travel ($13x), zero being at the opposite end: e.g. Z homed at the top reads 97, the table side is 0. Only for axes homed in the positive direction." },
+    { Setting_UserDefined_8, "Axes watched for overload in motion: the shaft stops while the target moves on (same threshold and time as the motor stall, $455 and $456). The motor stops pushing at once, motion is aborted with a motor fault alarm, and all axes back off along the path." },
+    { Setting_UserDefined_9, "How far the axes back off along the travelled path after an overload. Coordinates stay valid: no homing needed after unlocking." }
 };
 
 static void xr_settings_save (void)
@@ -672,14 +1099,24 @@ static void xr_settings_restore (void)
     xr_settings.home_by_motor = AXES_BITMASK;
     xr_settings.stall_deg = XR_STALL_DEG_DEFAULT;
     xr_settings.stall_ms = XR_STALL_MS_DEFAULT;
+    xr_settings.home_at_max = 0;
+    xr_settings.overload_axes = AXES_BITMASK;
+    xr_settings.retract_mm = XR_RETRACT_MM_DEFAULT;
 
     hal.nvs.memcpy_to_nvs(xr_nvs_address, (uint8_t *)&xr_settings, sizeof(xr_settings_t), true);
 }
 
 static void xr_settings_load (void)
 {
-    if(hal.nvs.memcpy_from_nvs((uint8_t *)&xr_settings, xr_nvs_address, sizeof(xr_settings_t), true) != NVS_TransferResult_OK)
-        xr_settings_restore();
+    if(hal.nvs.memcpy_from_nvs((uint8_t *)&xr_settings, xr_nvs_address, sizeof(xr_settings_t), true) != NVS_TransferResult_OK) {
+        // Данные прежнего набора (короче на новые поля) — сохранить, новое — по умолчанию.
+        if(hal.nvs.memcpy_from_nvs((uint8_t *)&xr_settings, xr_nvs_address, XR_SETTINGS_V1_SIZE, true) == NVS_TransferResult_OK) {
+            xr_settings.overload_axes = AXES_BITMASK;
+            xr_settings.retract_mm = XR_RETRACT_MM_DEFAULT;
+            hal.nvs.memcpy_to_nvs(xr_nvs_address, (uint8_t *)&xr_settings, sizeof(xr_settings_t), true);
+        } else
+            xr_settings_restore();
+    }
     xr_apply_steps();
 }
 
@@ -707,6 +1144,56 @@ static void xr_settings_init (void)
         settings_register(&details);
 }
 
+// ---------------------------------------------------------------- ноль у дальнего края ($457)
+
+// Ядро после хоминга ставит точке хоминга ноль (или отрицательную координату), рабочая зона оси,
+// хомящейся в плюс, — отрицательная. Для осей из $457 наоборот: точка хоминга — длина хода
+// ($13x), ноль — у противоположного края, зона — от 0 до длины хода (Z: верх — 97, стол — 0).
+// Положение валов при этом не меняется: счёт виртуальных шагов у драйвера свой.
+static on_homing_completed_ptr on_homing_completed;
+
+static void xr_homing_completed (axes_signals_t cycle, bool success)
+{
+    if(success) {
+        const uint8_t mask = (uint8_t)(xr_settings.home_at_max & ~settings.homing.dir_mask.mask & AXES_BITMASK);
+        bool moved = false;
+
+        for(unsigned i = 0; i < N_AXIS; i++) {
+            if(!((mask & sys.homed.mask) >> i & 1u))
+                continue;
+            const float top = -settings.axis[i].max_travel; // длина хода хранится отрицательной
+            // Какие оси только что отхомлены, по cycle не узнать: при $H в нём маска последнего
+            // прохода. Признак — ядро заново записало оси свою точку хоминга.
+            if(sys.home_position[i] != top) {
+                sys.home_position[i] = top;
+                sys.position[i] = lroundf(top * settings.axis[i].steps_per_mm);
+                ref_valid &= (uint8_t)~(1u << i);
+                moved = true;
+            }
+            // Ядро только что пересчитало зону всех осей — для этих ставим свою.
+            sys.work_envelope.min.values[i] = 0.0f;
+            sys.work_envelope.max.values[i] = top;
+        }
+        if(moved)
+            sync_position();
+    }
+
+    // Привязка к энкодерам — для осей, отхомленных сейчас (у остальных она уже есть), если узел
+    // на связи. Путь для отхода после перегрузки начинается заново.
+    const uint8_t here = xr_axes_present();
+    for(unsigned i = 0; i < N_AXIS; i++)
+        if(((sys.homed.mask & here & (uint8_t)~ref_valid) >> i) & 1u)
+            ref_take(i);
+    __disable_irq();
+    hist_n = 0;
+    for(unsigned i = 0; i < N_AXIS; i++)
+        hist_last[i] = vaxis[i].count;
+    __enable_irq();
+
+    if(on_homing_completed)
+        on_homing_completed(cycle, success);
+}
+
 // ---------------------------------------------------------------- команды $XR…
 
 static status_code_t xr_cmd_run (sys_state_t state, char *args)
@@ -730,8 +1217,9 @@ static status_code_t xr_cmd_stop (sys_state_t state, char *args)
     return Status_OK;
 }
 
-// [XR:run=1|line=1|cyc=12345,late=0|N1=OP,12.34567,ferr=0.00012,miss=0|N2=--|N3=FLT,0.00000,…]
-// Цикл, общая линия (1 — отпущена), циклов и опозданий кадра с прошлого запроса; по узлам —
+// [XR:run=1|line=1|cyc=12345,late=0|ref=7|N1=OP,12.34567,ferr=0.00012,miss=0|N2=--|N3=FLT,0.00000,…]
+// Цикл, общая линия (1 — отпущена), циклов и опозданий кадра с прошлого запроса, оси с привязкой
+// координат к энкодерам (маска); по узлам —
 // состояние, положение вала (обороты), наибольшая ошибка слежения (обороты) и пропуски ответов
 // с прошлого запроса.
 static status_code_t xr_cmd_info (sys_state_t state, char *args)
@@ -750,6 +1238,8 @@ static status_code_t xr_cmd_info (sys_state_t state, char *args)
     hal.stream.write(uitoa(cycles));
     hal.stream.write(",late=");
     hal.stream.write(uitoa(late));
+    hal.stream.write("|ref=");
+    hal.stream.write(uitoa(ref_valid));
     for(unsigned k = 1; k <= N_AXIS; k++) {
         uint8_t st;
         uint32_t missed;
@@ -879,6 +1369,12 @@ static bool driver_setup (settings_t *settings)
     on_realtime_report = grbl.on_realtime_report;
     grbl.on_realtime_report = xr_realtime_report;
 
+    on_homing_completed = grbl.on_homing_completed;
+    grbl.on_homing_completed = xr_homing_completed;
+
+    on_reset = grbl.on_reset;
+    grbl.on_reset = xr_reset;
+
     xr_commands_init();
 
     if(xr_settings.autostart)
@@ -895,7 +1391,7 @@ bool driver_init (void)
     xr_init(N_AXIS);
 
     hal.info = "GD32F303";
-    hal.driver_version = "261222";
+    hal.driver_version = "261223";
     hal.driver_url = "XR_SERVO_42D";
     hal.board = "XRbus bridge";
     hal.driver_setup = driver_setup;
